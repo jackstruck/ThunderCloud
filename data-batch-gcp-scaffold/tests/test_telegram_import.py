@@ -375,6 +375,50 @@ class TelegramImportTests(unittest.TestCase):
         self.assertEqual(dict((item["key"],item["value"]) for item in metadata["items"])[
             "telegram-run-mode"],"status")
 
+    def test_scheduled_backfill_pauses_after_handoff(self):
+        calls = []
+        metadata = {"fingerprint":"test","items":[
+            {"key":"telegram-run-enabled","value":"true"}]}
+
+        def request(_session, method, url, **_kwargs):
+            calls.append((method,url))
+            return {"status":"TERMINATED","metadata":metadata} if method == "GET" else {}
+
+        env = {"FACE_PROJECT_ID":"teak-banner-dome","FACE_REGION":"us-central1",
+               "FACE_TELEGRAM_ZONE":"us-central1-a","FACE_TELEGRAM_VM":"face-telegram-import"}
+        with patch.dict(os.environ,env), \
+             patch.object(telegram_controller.google.auth,"default",return_value=(object(),None)), \
+             patch.object(telegram_controller,"AuthorizedSession",return_value=object()), \
+             patch.object(telegram_controller,"request_json",side_effect=request), \
+             patch.object(telegram_controller,"historical_handoff_complete",return_value=True):
+            self.assertEqual(start("backfill",scheduled=True)["action"],"backfill_schedule_paused")
+        self.assertTrue(any(url.endswith("/face-telegram-backfill:pause") for _,url in calls))
+        self.assertFalse(any(url.endswith("/start") for _,url in calls))
+
+    def test_handoff_waits_for_every_media_item(self):
+        class Cursor:
+            def __init__(self, channels, active):
+                self.channels,self.active = channels,active
+            def execute(self, *_): pass
+            def fetchall(self): return self.channels
+            def fetchone(self): return (self.active,)
+            def close(self): pass
+        class Connection:
+            def __init__(self, cursor): self._cursor=cursor
+            def cursor(self): return self._cursor
+            def close(self): pass
+        class Database:
+            def __init__(self, cursor): self._cursor=cursor
+            def connect(self): return Connection(self._cursor)
+            def close(self): pass
+        env={"FACE_CLOUD_SQL_INSTANCE":"test","FACE_DB_USER":"test"}
+        with patch.dict(os.environ,env):
+            for channels,active,expected in (([],False,False), ([(False,)],False,False),
+                                             ([(True,)],True,False), ([(True,)],False,True)):
+                with patch.object(telegram_controller,"Database",return_value=Database(
+                        Cursor(channels,active))):
+                    self.assertEqual(telegram_controller.historical_handoff_complete(),expected)
+
 
 if __name__ == "__main__":
     unittest.main()

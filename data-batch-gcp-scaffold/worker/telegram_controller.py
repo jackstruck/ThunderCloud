@@ -10,6 +10,8 @@ import time
 import google.auth
 from google.auth.transport.requests import AuthorizedSession
 
+from .db import Database
+
 
 def endpoint(project: str, zone: str, name: str) -> str:
     return f"https://compute.googleapis.com/compute/v1/projects/{project}/zones/{zone}/instances/{name}"
@@ -31,7 +33,32 @@ def wait_metadata(session, url: str, expected: dict[str, str]) -> None:
     raise TimeoutError("Telegram VM run mode update did not become visible")
 
 
-def start(mode: str, pilot_ids: list[int] | None = None) -> dict:
+def historical_handoff_complete() -> bool:
+    """A finished scan and no claimable or leased history permit weekly-only operation."""
+    database = Database(os.environ["FACE_CLOUD_SQL_INSTANCE"], os.environ["FACE_DB_USER"],
+                        os.environ.get("FACE_DB_NAME", "face_index"),
+                        os.environ.get("FACE_CLOUD_SQL_IP_TYPE", "PUBLIC"))
+    try:
+        connection = database.connect()
+        try:
+            cursor = connection.cursor()
+            try:
+                cursor.execute("SELECT backfill_complete FROM telegram_channel_state")
+                channels = cursor.fetchall()
+                if len(channels) != 1 or not channels[0][0]:
+                    return False
+                cursor.execute("""SELECT EXISTS(SELECT 1 FROM telegram_media_item
+                    WHERE state IN ('pending','leased','archived'))""")
+                return not cursor.fetchone()[0]
+            finally:
+                cursor.close()
+        finally:
+            connection.close()
+    finally:
+        database.close()
+
+
+def start(mode: str, pilot_ids: list[int] | None = None, *, scheduled: bool = False) -> dict:
     if mode not in {"inventory","pilot","backfill","weekly","status"}:
         raise ValueError("Unknown Telegram VM mode")
     if mode == "pilot":
@@ -53,6 +80,11 @@ def start(mode: str, pilot_ids: list[int] | None = None) -> dict:
     items = {item["key"]: item["value"] for item in metadata.get("items",[])}
     if items.get("telegram-run-enabled") != "true" and mode != "status":
         return {"state":"gated","action":"skipped"}
+    if scheduled and mode == "backfill" and historical_handoff_complete():
+        schedule = (f"https://cloudscheduler.googleapis.com/v1/projects/{project}/locations/"
+                    f"{os.environ['FACE_REGION']}/jobs/face-telegram-backfill:pause")
+        request_json(session,"POST",schedule,json={})
+        return {"state":"complete","action":"backfill_schedule_paused"}
     items["telegram-run-mode"] = mode
     if mode == "pilot":
         items["telegram-pilot-message-ids"] = ",".join(str(value) for value in pilot_ids)
@@ -70,7 +102,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode",choices=("backfill","weekly"))
     args = parser.parse_args()
-    print(json.dumps(start(args.mode),sort_keys=True))
+    print(json.dumps(start(args.mode,scheduled=True),sort_keys=True))
 
 
 if __name__ == "__main__":

@@ -232,6 +232,39 @@ resource "google_project_iam_member" "telegram_controller_logging" {
   member  = google_service_account.telegram_controller[0].member
 }
 
+resource "google_project_iam_custom_role" "telegram_schedule_pauser" {
+  count       = local.telegram_runtime_enabled ? 1 : 0
+  project     = var.project_id
+  role_id     = "faceTelegramSchedulePauser"
+  title       = "Telegram backfill schedule pauser"
+  description = "Pause the temporary importer schedule after historical handoff."
+  permissions = ["cloudscheduler.jobs.pause"]
+}
+
+resource "google_project_iam_member" "telegram_controller_pause" {
+  count   = local.telegram_runtime_enabled ? 1 : 0
+  project = var.project_id
+  role    = google_project_iam_custom_role.telegram_schedule_pauser[0].name
+  member  = google_service_account.telegram_controller[0].member
+}
+
+resource "google_project_iam_member" "telegram_controller_sql" {
+  for_each = local.telegram_runtime_enabled ? toset([
+    "roles/cloudsql.client", "roles/cloudsql.instanceUser"
+  ]) : toset([])
+  project = var.project_id
+  role    = each.value
+  member  = google_service_account.telegram_controller[0].member
+}
+
+resource "google_sql_user" "telegram_controller" {
+  count    = local.telegram_runtime_enabled ? 1 : 0
+  project  = var.project_id
+  instance = google_sql_database_instance.postgres.name
+  name     = trimsuffix(google_service_account.telegram_controller[0].email, ".gserviceaccount.com")
+  type     = "CLOUD_IAM_SERVICE_ACCOUNT"
+}
+
 resource "google_cloud_run_v2_job" "telegram_controller" {
   for_each            = local.telegram_runtime_enabled ? toset(["backfill", "weekly"]) : toset([])
   project             = var.project_id
@@ -255,6 +288,26 @@ resource "google_cloud_run_v2_job" "telegram_controller" {
           value = var.project_id
         }
         env {
+          name  = "FACE_REGION"
+          value = var.region
+        }
+        env {
+          name  = "FACE_CLOUD_SQL_INSTANCE"
+          value = google_sql_database_instance.postgres.connection_name
+        }
+        env {
+          name  = "FACE_CLOUD_SQL_IP_TYPE"
+          value = "PUBLIC"
+        }
+        env {
+          name  = "FACE_DB_USER"
+          value = google_sql_user.telegram_controller[0].name
+        }
+        env {
+          name  = "FACE_DB_NAME"
+          value = google_sql_database.app.name
+        }
+        env {
           name  = "FACE_TELEGRAM_ZONE"
           value = var.telegram_zone
         }
@@ -265,6 +318,8 @@ resource "google_cloud_run_v2_job" "telegram_controller" {
       }
     }
   }
+  depends_on = [google_project_iam_member.telegram_controller_sql,
+  google_project_iam_member.telegram_controller_pause]
 }
 
 resource "google_service_account" "telegram_scheduler" {
@@ -292,6 +347,10 @@ resource "google_cloud_scheduler_job" "telegram" {
   schedule    = each.key == "weekly" ? "0 3 * * MON" : "0 */6 * * *"
   time_zone   = "Etc/UTC"
   paused      = false
+  lifecycle {
+    # The backfill controller pauses its own schedule after handoff.
+    ignore_changes = [paused]
+  }
   http_target {
     uri         = "https://run.googleapis.com/v2/projects/${var.project_id}/locations/${var.region}/jobs/${each.value.name}:run"
     http_method = "POST"
