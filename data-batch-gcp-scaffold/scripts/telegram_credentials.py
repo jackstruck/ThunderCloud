@@ -5,7 +5,10 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import os
 import re
+import subprocess
+import tempfile
 from getpass import getpass
 from pathlib import Path
 
@@ -137,25 +140,36 @@ async def qr_login(project: str) -> None:
     try:
         await telegram.connect()
         qr = await telegram.qr_login()
-        for attempt in range(4):
+        for attempt in range(8):
             if attempt:
                 await qr.recreate()
-            image = qrcode.QRCode(border=1)
+            image = qrcode.QRCode(border=4)
             image.add_data(qr.url)
             image.make(fit=True)
-            print("In Telegram on your signed-in phone: Settings > Devices > Link Desktop Device.")
-            print("Scan this QR code from the Codespace terminal before it expires:")
-            image.print_ascii(invert=True)
+            fd, filename = tempfile.mkstemp(prefix="telegram-login-",suffix=".png",dir="/dev/shm")
+            os.close(fd)
+            path = Path(filename)
             try:
-                await qr.wait()
-                break
-            except SessionPasswordNeededError:
-                await telegram.sign_in(password=getpass("Telegram 2FA password: "))
-                break
-            except asyncio.TimeoutError:
-                print("QR code expired; generating a new one.")
+                image.make_image(fill_color="black",back_color="white").save(path)
+                print("In Telegram on your signed-in phone: Settings > Devices > Link Desktop Device.")
+                print(f"Scan the QR image opened in Codespace, or open this file there: {path}")
+                try:
+                    subprocess.Popen(["code","--reuse-window",str(path)],
+                                     stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+                except FileNotFoundError:
+                    print("Codespace image preview did not open automatically.")
+                try:
+                    await qr.wait()
+                    break
+                except SessionPasswordNeededError:
+                    await telegram.sign_in(password=getpass("Telegram 2FA password: "))
+                    break
+                except asyncio.TimeoutError:
+                    print("QR code expired; opening a new image.")
+            finally:
+                path.unlink(missing_ok=True)
         else:
-            raise TimeoutError("QR login expired four times; rerun when ready to scan")
+            raise TimeoutError("QR login expired eight times; rerun when ready to scan")
         await store_verified_session(telegram, secrets, project, channel_id)
     finally:
         await telegram.disconnect()

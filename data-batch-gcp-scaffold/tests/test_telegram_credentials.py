@@ -4,6 +4,7 @@ import asyncio
 import io
 import unittest
 from contextlib import redirect_stdout
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -72,8 +73,11 @@ class CredentialLoginTests(unittest.TestCase):
         stored = []
         values = {"channel-id":"4465483202","api-id":"30467223",
                   "api-hash":"a"*32}
-        qr_image = SimpleNamespace(add_data=lambda _value:None,make=lambda **_kwargs:None,
-                                   print_ascii=lambda **_kwargs:None)
+        qr_image = SimpleNamespace(
+            add_data=lambda _value:None,
+            make=lambda **_kwargs:None,
+            make_image=lambda **_kwargs:SimpleNamespace(
+                save=lambda path:Path(path).write_bytes(b"test PNG")))
         output = io.StringIO()
         with patch.object(telegram_credentials.secretmanager,"SecretManagerServiceClient"), \
              patch.object(telegram_credentials,"read_secret",side_effect=lambda _c,_p,k:values[k]), \
@@ -81,6 +85,7 @@ class CredentialLoginTests(unittest.TestCase):
              patch.object(telegram_credentials,"resolve_channel",new_callable=AsyncMock,return_value=object()), \
              patch("telethon.TelegramClient",return_value=fake), \
              patch("qrcode.QRCode",return_value=qr_image), \
+             patch.object(telegram_credentials.subprocess,"Popen") as open_image, \
              redirect_stdout(output):
             asyncio.run(telegram_credentials.qr_login("test-project"))
         self.assertTrue(fake.qr_requested)
@@ -88,6 +93,8 @@ class CredentialLoginTests(unittest.TestCase):
         self.assertEqual(stored,[("session","test-session")])
         self.assertIn("Settings > Devices",output.getvalue())
         self.assertNotIn("test-session",output.getvalue())
+        preview_path = Path(open_image.call_args.args[0][-1])
+        self.assertFalse(preview_path.exists())
 
 
 if __name__ == "__main__":
