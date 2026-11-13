@@ -1,0 +1,67 @@
+#!/bin/bash
+set -euo pipefail
+
+metadata() {
+  curl --fail --silent --show-error -H 'Metadata-Flavor: Google' \
+    "http://metadata.google.internal/computeMetadata/v1/instance/attributes/$1"
+}
+
+finish() {
+  shutdown -h now
+}
+trap finish EXIT
+
+mode="$(metadata telegram-run-mode)"
+if [[ "$(metadata telegram-run-enabled)" != "true" && "$mode" != "status" ]]; then
+  echo 'Telegram importer boot gate is closed'
+  exit 0
+fi
+
+image="$(metadata telegram-image)"
+if [[ ! "$image" =~ ^${region}-docker\.pkg\.dev/${project}/[^[:space:]]+@sha256:[0-9a-f]{64}$ ]]; then
+  echo 'Invalid pinned Telegram image' >&2
+  exit 1
+fi
+case "$mode" in
+  backfill) command=run ;;
+  weekly) command=weekly ;;
+  inventory) command=inventory ;;
+  pilot) command=run ;;
+  status) command=status ;;
+  *) echo 'Invalid Telegram run mode' >&2; exit 1 ;;
+esac
+
+disk=/dev/disk/by-id/google-telegram-scratch
+mkdir -p /mnt/disks/telegram
+if ! blkid "$disk" >/dev/null 2>&1; then
+  mkfs.ext4 -F "$disk"
+fi
+mount "$disk" /mnt/disks/telegram
+mkdir -p /mnt/disks/telegram/scratch /mnt/disks/telegram/docker-config
+chown -R 10001:10001 /mnt/disks/telegram/scratch
+export DOCKER_CONFIG=/mnt/disks/telegram/docker-config
+docker-credential-gcr configure-docker --registries ${region}-docker.pkg.dev
+docker pull "$image"
+
+args=("/opt/venv/bin/python" "-u" "-m" "worker.telegram_import" "$command")
+if [[ "$mode" == "pilot" ]]; then
+  pilot_ids="$(metadata telegram-pilot-message-ids)"
+  if [[ ! "$pilot_ids" =~ ^[1-9][0-9]*(,[1-9][0-9]*){0,49}$ ]]; then
+    echo 'Pilot message IDs are missing or invalid' >&2
+    exit 1
+  fi
+  args+=("--max-items" "50" "--pilot-message-ids" "$pilot_ids")
+fi
+
+timeout --signal=TERM --kill-after=600 518400 \
+docker run --rm --name face-telegram-import --network host \
+  --mount type=bind,src=/mnt/disks/telegram/scratch,dst=/scratch \
+  -e FACE_PROJECT_ID='${project}' \
+  -e FACE_CLOUD_SQL_INSTANCE='${sql_instance}' \
+  -e FACE_CLOUD_SQL_IP_TYPE=PRIVATE \
+  -e FACE_DB_USER='${db_user}' \
+  -e FACE_DB_NAME='${db_name}' \
+  -e FACE_BUCKET='${bucket}' \
+  -e FACE_CSEK_SECRET='${csek_secret}' \
+  -e FACE_SUBMISSION_PRINCIPAL='${principal}' \
+  "$image" "$${args[@]}"

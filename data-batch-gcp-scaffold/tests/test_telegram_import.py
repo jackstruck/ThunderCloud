@@ -1,0 +1,358 @@
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import os
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from PIL import Image
+
+from worker.telegram_conversion import Output, image_outputs, video_outputs
+from worker.telegram_import import Archive, Repository, batch_id, classify, output_key, process_item, scan
+from worker import telegram_controller
+from worker.telegram_controller import start
+
+
+class FakeRepository:
+    def __init__(self):
+        self.snapshot = None
+        self.cursor = 0
+        self.complete = False
+        self.last_scanned = 0
+        self.rows = set()
+
+    def state(self):
+        return {"snapshot": self.snapshot,"cursor": self.cursor,
+                "complete": self.complete,"last_scanned": self.last_scanned}
+
+    def begin_scan(self, snapshot, *, backfill):
+        if backfill and self.snapshot is None:
+            self.snapshot = snapshot
+
+    def record_message(self, message, *, backfill):
+        if classify(message):
+            self.rows.add(message.id)
+        if backfill:
+            self.cursor = max(self.cursor,message.id)
+        return bool(classify(message))
+
+    def finish_scan(self, snapshot, *, backfill):
+        if backfill:
+            self.complete = True
+            self.cursor = snapshot
+        self.last_scanned = snapshot
+
+
+class FakeTelegram:
+    def __init__(self, messages):
+        self.messages = messages
+
+    async def get_messages(self, _channel, limit):
+        assert limit == 1
+        return self.messages[-1:] if self.messages else []
+
+    async def iter_messages(self, _channel, *, min_id, max_id, reverse, wait_time):
+        assert reverse and wait_time == 1
+        for message in self.messages:
+            if min_id < message.id < max_id:
+                yield message
+
+
+class InterruptedTelegram(FakeTelegram):
+    async def iter_messages(self, _channel, *, min_id, max_id, reverse, wait_time):
+        async for item in super().iter_messages(
+                _channel,min_id=min_id,max_id=max_id,reverse=reverse,wait_time=wait_time):
+            if item.id == 3:
+                raise ConnectionError("synthetic interrupted scan")
+            yield item
+
+
+class ReceiptCursor:
+    rowcount = 1
+
+    def execute(self, sql, parameters):
+        assert sql.count("%s") == len(parameters), (sql.count("%s"),len(parameters))
+
+    def fetchone(self):
+        return (0,)
+
+    def close(self):
+        pass
+
+
+class ReceiptConnection:
+    def cursor(self):
+        return ReceiptCursor()
+
+    def commit(self):
+        pass
+
+    def rollback(self):
+        pass
+
+    def close(self):
+        pass
+
+
+class ReceiptDatabase:
+    def connect(self):
+        return ReceiptConnection()
+
+
+class ClaimCursor(ReceiptCursor):
+    def __init__(self, calls):
+        self.calls = calls
+
+    def execute(self, sql, parameters):
+        super().execute(sql,parameters)
+        self.calls.append((sql,parameters))
+
+    def fetchone(self):
+        return None
+
+
+class ClaimConnection(ReceiptConnection):
+    def __init__(self, calls):
+        self.calls = calls
+
+    def cursor(self):
+        return ClaimCursor(self.calls)
+
+
+class ClaimDatabase(ReceiptDatabase):
+    def __init__(self):
+        self.calls = []
+
+    def connect(self):
+        return ClaimConnection(self.calls)
+
+
+def message(ident, kind="photo"):
+    return SimpleNamespace(id=ident, photo=object() if kind == "photo" else None,
+                           video=object() if kind == "video" else None,
+                           video_note=None,document=None,sticker=None)
+
+
+class TelegramImportTests(unittest.TestCase):
+    def test_backfill_and_weekly_watermark(self):
+        repository = FakeRepository()
+        client = FakeTelegram([message(1),message(2,"video"),message(3,"text")])
+        result = asyncio.run(scan(client,object(),repository))
+        self.assertEqual((result["scanned"],result["media_found"]),(3,2))
+        self.assertEqual(repository.rows,{1,2})
+        self.assertEqual(repository.last_scanned,3)
+        client.messages.append(message(4))
+        self.assertEqual(asyncio.run(scan(client,object(),repository))["scanned"],0)
+        result = asyncio.run(scan(client,object(),repository,weekly=True))
+        self.assertEqual((result["scanned"],result["media_found"]),(1,1))
+        self.assertEqual(repository.last_scanned,4)
+
+    def test_interrupted_backfill_resumes_without_skipping_media(self):
+        repository = FakeRepository()
+        messages = [message(i) for i in range(1,5)]
+        with self.assertRaises(ConnectionError):
+            asyncio.run(scan(InterruptedTelegram(messages),object(),repository))
+        self.assertEqual(repository.cursor,2)
+        self.assertFalse(repository.complete)
+        self.assertEqual(repository.last_scanned,0)
+        result = asyncio.run(scan(FakeTelegram(messages),object(),repository))
+        self.assertEqual(result["scanned"],2)
+        self.assertEqual(repository.rows,{1,2,3,4})
+        self.assertEqual(repository.last_scanned,4)
+
+    def test_interrupted_weekly_scan_does_not_advance_watermark(self):
+        repository = FakeRepository()
+        repository.complete = True
+        repository.last_scanned = 1
+        messages = [message(i) for i in range(1,5)]
+        with self.assertRaises(ConnectionError):
+            asyncio.run(scan(InterruptedTelegram(messages),object(),repository,weekly=True))
+        self.assertEqual(repository.last_scanned,1)
+        result = asyncio.run(scan(FakeTelegram(messages),object(),repository,weekly=True))
+        self.assertEqual(result["scanned"],3)
+        self.assertEqual(repository.last_scanned,4)
+
+    def test_stable_keys_and_media_scope(self):
+        self.assertEqual(batch_id(4465483202),batch_id(4465483202))
+        self.assertNotEqual(output_key(4465483202,1,0,0),output_key(4465483202,1,0,1))
+        self.assertIsNone(classify(message(1,"text")))
+        self.assertEqual(classify(message(1,"photo")),"image")
+
+    def test_small_generated_media_is_processable(self):
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            photo = root / "photo.jpg"
+            Image.new("RGB",(64,64),(30,40,50)).save(photo)
+            self.assertEqual(image_outputs(photo,root)[0].path,photo)
+            video = root / "video.mp4"
+            subprocess.run(["ffmpeg","-v","error","-f","lavfi","-i","testsrc=size=64x64:rate=4",
+                            "-t","1","-c:v","libx264","-pix_fmt","yuv420p",str(video)],
+                           check=True,capture_output=True)
+            outputs = video_outputs(video,root)
+            self.assertEqual(len(outputs),1)
+            self.assertEqual(outputs[0].content_type,"video/mp4")
+
+    def test_receipt_checkpoint_queries_bind_all_values(self):
+        repository = Repository(ReceiptDatabase(),4465483202)
+        item = {"message_id":10,"index":0,"owner":"00000000-0000-0000-0000-000000000001",
+                "attempts":0,"original_name":None}
+        receipt = {"object_name":"videos/telegram/4465483202/original/10-0.jpg",
+                   "generation":1,"sha256":"a"*64,"bytes":123}
+        repository.save_original(item,receipt)
+        repository.save_output(item,0,receipt,Output(Path("/tmp/example.jpg"),"image/jpeg",0))
+        repository.set_expected_outputs(item,1)
+        repository.release(item,"test",capacity=True)
+
+    def test_pilot_claim_restricts_inventory_ids(self):
+        database = ClaimDatabase()
+        repository = Repository(database,4465483202)
+        self.assertIsNone(repository.claim([7,19,42]))
+        sql,parameters = database.calls[-1]
+        self.assertIn("message_id = ANY(%s::bigint[])",sql)
+        self.assertEqual(parameters[0:2],(4465483202,[7,19,42]))
+        self.assertIsNone(repository.claim())
+        self.assertNotIn("message_id = ANY",database.calls[-1][0])
+
+    def test_archived_original_resumes_without_telegram(self):
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            photo = root / "photo.jpg"
+            Image.new("RGB",(64,64),(30,40,50)).save(photo)
+            digest = hashlib.sha256(photo.read_bytes()).hexdigest()
+            receipt = {"object_name":"videos/telegram/4465483202/original/10-0.jpg",
+                       "generation":7,"sha256":digest,"bytes":photo.stat().st_size,
+                       "content_type":"image/jpeg"}
+            item = {"message_id":10,"index":0,"original_name":receipt["object_name"],
+                    "original_generation":7,"original_sha256":digest,
+                    "original_bytes":photo.stat().st_size,"reported_bytes":photo.stat().st_size,
+                    "mime":"image/jpeg","expected_outputs":None}
+
+            class FakeArchive:
+                bucket = SimpleNamespace(name="test-bucket")
+
+                def restore_original(self, _item, target):
+                    target.write_bytes(photo.read_bytes())
+                    return receipt
+
+                def upload(self, *_args):
+                    raise AssertionError("Already archived original must not be uploaded again")
+
+            class FakeRepo:
+                channel_id = 4465483202
+                output = None
+                finished = False
+
+                def save_output(self, _item, _segment, saved_receipt, _output):
+                    self.output = {"segment":0,"object_name":saved_receipt["object_name"],
+                                   "generation":saved_receipt["generation"],
+                                   "sha256":saved_receipt["sha256"],"bytes":saved_receipt["bytes"],
+                                   "content_type":saved_receipt["content_type"],
+                                   "key":output_key(self.channel_id,10,0,0),"queue_id":None}
+
+                def set_expected_outputs(self, _item, count):
+                    assert count == 1
+
+                def outputs(self, _item):
+                    return [self.output]
+
+                def mark_queued(self, _item, _segment, queue_id):
+                    assert queue_id == "00000000-0000-0000-0000-000000000001"
+
+                def finish_item(self, _item):
+                    self.finished = True
+
+            class FakeQueue:
+                def enqueue(self, *_args):
+                    return "00000000-0000-0000-0000-000000000001"
+
+            class NoTelegram:
+                async def get_messages(self, *_args, **_kwargs):
+                    raise AssertionError("Archived original must not need Telegram message")
+
+            repo = FakeRepo()
+            with patch("worker.telegram_import.shutil.disk_usage",
+                       return_value=SimpleNamespace(free=100*1024**3)):
+                asyncio.run(process_item(NoTelegram(),object(),repo,FakeQueue(),FakeArchive(),
+                                         item,root/"scratch","test@example.com",None))
+            self.assertTrue(repo.finished)
+            self.assertFalse((root/"scratch"/"10-0").exists())
+
+    def test_archive_restore_pins_generation_and_checks_digest(self):
+        with tempfile.TemporaryDirectory() as root:
+            data = b"saved original bytes"
+            calls = []
+
+            class FakeBlob:
+                generation = 7
+                size = len(data)
+                content_type = "image/jpeg"
+                _properties = {"customerEncryption":{"encryptionAlgorithm":"AES256"}}
+
+                def reload(self, **kwargs):
+                    calls.append(("reload",kwargs))
+
+                def download_to_filename(self, path, **kwargs):
+                    calls.append(("download",kwargs))
+                    Path(path).write_bytes(data)
+
+            class FakeBucket:
+                def blob(self, name, **kwargs):
+                    calls.append(("blob",name,kwargs))
+                    return FakeBlob()
+
+            archive = Archive.__new__(Archive)
+            archive.bucket = FakeBucket()
+            archive.key = b"test-key"
+            item = {"original_name":"videos/telegram/4465483202/original/10-0.jpg",
+                    "original_generation":7,"original_bytes":len(data),
+                    "original_sha256":hashlib.sha256(data).hexdigest(),"mime":"image/jpeg"}
+            receipt = archive.restore_original(item,Path(root)/"original.jpg")
+            self.assertEqual(receipt["sha256"],item["original_sha256"])
+            self.assertEqual(calls[0][2]["generation"],7)
+            self.assertEqual(calls[1][1]["if_generation_match"],7)
+            self.assertEqual(calls[2][1]["if_generation_match"],7)
+            with self.assertRaises(RuntimeError):
+                archive.restore_original({**item,"original_sha256":"0"*64},Path(root)/"bad.jpg")
+
+    def test_pilot_controller_rejects_missing_or_duplicate_ids_before_api_call(self):
+        with self.assertRaises(ValueError):
+            start("pilot",None)
+        with self.assertRaises(ValueError):
+            start("pilot",[7,7])
+        with self.assertRaises(ValueError):
+            start("backfill",[7])
+
+    def test_status_controller_can_start_while_import_gate_is_closed(self):
+        calls = []
+        metadata = {"fingerprint":"test","items":[
+            {"key":"telegram-run-enabled","value":"false"},
+            {"key":"telegram-run-mode","value":"backfill"}]}
+
+        def request(_session, method, url, **kwargs):
+            calls.append((method,url))
+            if method == "GET":
+                return {"status":"TERMINATED","metadata":metadata}
+            if url.endswith("/setMetadata"):
+                metadata["items"] = kwargs["json"]["items"]
+            return {}
+
+        env = {"FACE_PROJECT_ID":"teak-banner-dome","FACE_TELEGRAM_ZONE":"us-central1-a",
+               "FACE_TELEGRAM_VM":"face-telegram-import"}
+        with patch.dict(os.environ,env), \
+             patch.object(telegram_controller.google.auth,"default",return_value=(object(),None)), \
+             patch.object(telegram_controller,"AuthorizedSession",return_value=object()), \
+             patch.object(telegram_controller,"request_json",side_effect=request):
+            self.assertEqual(start("backfill")["state"],"gated")
+            self.assertEqual(start("status")["action"],"started")
+        self.assertEqual(sum(url.endswith("/start") for _,url in calls),1)
+        self.assertEqual(dict((item["key"],item["value"]) for item in metadata["items"])[
+            "telegram-run-mode"],"status")
+
+
+if __name__ == "__main__":
+    unittest.main()

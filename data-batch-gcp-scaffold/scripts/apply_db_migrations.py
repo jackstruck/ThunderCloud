@@ -28,6 +28,7 @@ def parser() -> argparse.ArgumentParser:
     result.add_argument("--database", default="face_index")
     result.add_argument("--admin-user", default="postgres")
     result.add_argument("--app-user", action="append", required=True)
+    result.add_argument("--telegram-user", help="Dedicated Telegram importer IAM database user")
     result.add_argument("--source-bucket", help="Reviewed bucket for existing retained sources")
     result.add_argument("--ip-type", choices=("PUBLIC", "PRIVATE"), default="PUBLIC")
     result.add_argument(
@@ -88,6 +89,12 @@ def main(argv=None) -> None:
                     "SELECT set_config('thundercloud.app_user', %s, true)", (app_user,)
                 )
                 cursor.execute((ROOT / "scripts/db_grants.sql").read_text())
+            if args.telegram_user:
+                cursor.execute(
+                    "SELECT set_config('thundercloud.app_user', %s, true)",
+                    (args.telegram_user,),
+                )
+                cursor.execute((ROOT / "scripts/telegram_db_grants.sql").read_text())
             connection.commit()
         except Exception:
             connection.rollback()

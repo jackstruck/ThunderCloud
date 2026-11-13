@@ -1,0 +1,185 @@
+"""Bounded, versioned media conversion for Telegram archive imports."""
+
+from __future__ import annotations
+
+import json
+import math
+import subprocess
+from dataclasses import dataclass
+from pathlib import Path
+
+from PIL import Image, ImageOps
+
+VERSION = 1
+MAX_IMAGE_BYTES = 26_214_400
+TARGET_IMAGE_BYTES = 24 * 1024 * 1024
+MAX_IMAGE_PIXELS = 50_000_000
+MAX_VIDEO_BYTES = 262_144_000
+TARGET_VIDEO_BYTES = 230 * 1024 * 1024
+MAX_VIDEO_SECONDS = 2700
+SEGMENT_SECONDS = 900
+
+
+@dataclass(frozen=True)
+class Output:
+    path: Path
+    content_type: str
+    segment_index: int
+    start_ms: int | None = None
+    end_ms: int | None = None
+
+
+class NeedsReview(RuntimeError):
+    pass
+
+
+def run(*args: str, timeout: int = 7200) -> None:
+    result = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+    if result.returncode:
+        # FFmpeg may echo input paths and metadata containing private captions.
+        raise NeedsReview(f"Media validation/conversion failed ({Path(args[0]).name}, exit {result.returncode})")
+
+
+def inspect_video(path: Path) -> dict:
+    result = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_format", "-show_streams", "-of", "json", str(path)],
+        capture_output=True, text=True, timeout=120,
+    )
+    if result.returncode:
+        raise NeedsReview("Video metadata could not be read")
+    info = json.loads(result.stdout)
+    if not any(stream.get("codec_type") == "video" for stream in info.get("streams", [])):
+        raise NeedsReview("No video stream")
+    try:
+        duration = float(info["format"]["duration"])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise NeedsReview("Video duration is unknown") from exc
+    if not math.isfinite(duration) or duration <= 0:
+        raise NeedsReview("Video duration is invalid")
+    return {"duration": duration, "streams": info["streams"]}
+
+
+def verify_video(path: Path, *, max_bytes: int = MAX_VIDEO_BYTES) -> float:
+    if path.stat().st_size > max_bytes:
+        raise NeedsReview("Video exceeds processing byte limit")
+    duration = inspect_video(path)["duration"]
+    if duration > MAX_VIDEO_SECONDS:
+        raise NeedsReview("Video exceeds processing duration limit")
+    run("ffmpeg", "-v", "error", "-xerror", "-i", str(path), "-f", "null", "-")
+    return duration
+
+
+def image_outputs(source: Path, work: Path) -> list[Output]:
+    try:
+        with Image.open(source) as opened:
+            fmt = opened.format
+            if opened.width * opened.height > 200_000_000:
+                raise NeedsReview("Image is too large to decode safely")
+            opened.load()
+            if (fmt in {"JPEG", "PNG"} and source.stat().st_size <= MAX_IMAGE_BYTES
+                    and opened.width * opened.height <= MAX_IMAGE_PIXELS):
+                return [Output(source, "image/jpeg" if fmt == "JPEG" else "image/png", 0)]
+            image = ImageOps.exif_transpose(opened)
+            if image.width * image.height > MAX_IMAGE_PIXELS:
+                scale = math.sqrt(MAX_IMAGE_PIXELS / (image.width * image.height))
+                image = image.resize((max(1, int(image.width * scale)),
+                                      max(1, int(image.height * scale))), Image.Resampling.LANCZOS)
+            if image.mode in {"RGBA", "LA"} or "transparency" in image.info:
+                image = image.convert("RGBA")
+                target = work / "image.png"
+                image.save(target, format="PNG", optimize=True)
+                if target.stat().st_size <= TARGET_IMAGE_BYTES:
+                    with Image.open(target) as check:
+                        check.load()
+                    return [Output(target, "image/png", 0)]
+                # Keep alpha; reduce dimensions rather than silently flattening.
+                for _ in range(8):
+                    image = image.resize((max(1, int(image.width * 0.8)),
+                                          max(1, int(image.height * 0.8))), Image.Resampling.LANCZOS)
+                    image.save(target, format="PNG", optimize=True)
+                    if target.stat().st_size <= TARGET_IMAGE_BYTES:
+                        with Image.open(target) as check:
+                            check.load()
+                        return [Output(target, "image/png", 0)]
+                raise NeedsReview("Transparent image could not meet processing limit")
+            image = image.convert("RGB")
+            target = work / "image.jpg"
+            for scale_pass in range(9):
+                for quality in (92, 85, 78):
+                    image.save(target, format="JPEG", quality=quality, optimize=True)
+                    if target.stat().st_size <= TARGET_IMAGE_BYTES:
+                        with Image.open(target) as check:
+                            check.load()
+                        return [Output(target, "image/jpeg", 0)]
+                image = image.resize((max(1, int(image.width * 0.8)),
+                                      max(1, int(image.height * 0.8))), Image.Resampling.LANCZOS)
+            raise NeedsReview("Image could not meet processing limit")
+    except (OSError, ValueError, Image.DecompressionBombError) as exc:
+        raise NeedsReview("Image could not be decoded") from exc
+
+
+def encode_range(source: Path, work: Path, start: float, end: float, tag: str) -> Path:
+    target = work / f"{tag}.mp4"
+    run("ffmpeg", "-nostdin", "-v", "error", "-y", "-i", str(source),
+        "-ss", f"{start:.3f}", "-t", f"{end - start:.3f}",
+        "-map", "0:v:0", "-map", "0:a:0?", "-c:v", "libx264",
+        "-preset", "medium", "-crf", "20", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-movflags", "+faststart", str(target))
+    return target
+
+
+def video_outputs(source: Path, work: Path) -> list[Output]:
+    info = inspect_video(source)
+    duration = info["duration"]
+    if source.suffix.lower() == ".mp4" and source.stat().st_size <= MAX_VIDEO_BYTES and duration <= MAX_VIDEO_SECONDS:
+        try:
+            verify_video(source)
+            return [Output(source, "video/mp4", 0)]
+        except NeedsReview:
+            pass  # A broken or incompatible MP4 can be re-encoded.
+    if duration <= MAX_VIDEO_SECONDS:
+        remux = work / "remux.mp4"
+        try:
+            run("ffmpeg", "-nostdin", "-v", "error", "-y", "-i", str(source),
+                "-map", "0:v:0", "-map", "0:a:0?", "-c", "copy",
+                "-movflags", "+faststart", str(remux))
+            if remux.stat().st_size <= MAX_VIDEO_BYTES:
+                verify_video(remux)
+                return [Output(remux, "video/mp4", 0)]
+        except NeedsReview:
+            pass
+        remux.unlink(missing_ok=True)
+    intervals = [(float(start), min(float(start + SEGMENT_SECONDS), duration))
+                 for start in range(0, math.ceil(duration), SEGMENT_SECONDS)]
+    if len(intervals) > 1 and intervals[-1][1] - intervals[-1][0] < 1:
+        intervals[-2] = (intervals[-2][0], duration)
+        intervals.pop()
+    results = []
+
+    def convert(start: float, end: float, tag: str) -> None:
+        if end - start < .05:
+            raise NeedsReview("Video segment is too short to encode")
+        target = encode_range(source, work, start, end, tag)
+        if target.stat().st_size > TARGET_VIDEO_BYTES:
+            target.unlink(missing_ok=True)
+            if end - start < 30:
+                raise NeedsReview("Short video segment still exceeds processing limit")
+            middle = (start + end) / 2
+            convert(start, middle, tag + "a")
+            convert(middle, end, tag + "b")
+            return
+        verified_duration = verify_video(target)
+        if abs(verified_duration - (end - start)) > 2:
+            raise NeedsReview("Encoded video segment has an unexpected duration")
+        results.append((start, end, target))
+
+    for index, (start, end) in enumerate(intervals):
+        convert(start, end, str(index))
+    results.sort()
+    if not results or abs(results[0][0]) > .001 or abs(results[-1][1] - duration) > .001:
+        raise NeedsReview("Video segment coverage is incomplete")
+    for left, right in zip(results, results[1:]):
+        if abs(left[1] - right[0]) > .001:
+            raise NeedsReview("Video segment coverage has a gap")
+    return [Output(path, "video/mp4", index, round(start * 1000), round(end * 1000))
+            for index, (start, end, path) in enumerate(results)]
