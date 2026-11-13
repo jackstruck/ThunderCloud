@@ -291,7 +291,7 @@ resource "google_cloud_scheduler_job" "telegram" {
   description = each.key == "weekly" ? "Monday Telegram new-media scan" : "Temporary Telegram history backfill resume"
   schedule    = each.key == "weekly" ? "0 3 * * MON" : "0 */6 * * *"
   time_zone   = "Etc/UTC"
-  paused      = each.key == "weekly"
+  paused      = false
   http_target {
     uri         = "https://run.googleapis.com/v2/projects/${var.project_id}/locations/${var.region}/jobs/${each.value.name}:run"
     http_method = "POST"
