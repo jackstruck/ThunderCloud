@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import datetime
 import hashlib
 import os
 import subprocess
@@ -24,6 +25,8 @@ class FakeRepository:
         self.cursor = 0
         self.complete = False
         self.last_scanned = 0
+        self.scanned_count = 0
+        self.excluded_count = 0
         self.rows = set()
 
     def state(self):
@@ -37,14 +40,19 @@ class FakeRepository:
     def record_message(self, message, *, backfill):
         if classify(message):
             self.rows.add(message.id)
-        if backfill:
+        if backfill and message.id > self.cursor:
             self.cursor = max(self.cursor,message.id)
+            self.scanned_count += 1
+            self.excluded_count += int(classify(message) is None)
         return bool(classify(message))
 
-    def finish_scan(self, snapshot, *, backfill):
+    def finish_scan(self, snapshot, *, backfill, scanned, excluded):
         if backfill:
             self.complete = True
             self.cursor = snapshot
+        else:
+            self.scanned_count += scanned
+            self.excluded_count += excluded
         self.last_scanned = snapshot
 
 
@@ -146,11 +154,13 @@ class TelegramImportTests(unittest.TestCase):
         self.assertEqual((result["scanned"],result["media_found"]),(3,2))
         self.assertEqual(repository.rows,{1,2})
         self.assertEqual(repository.last_scanned,3)
+        self.assertEqual((repository.scanned_count,repository.excluded_count),(3,1))
         client.messages.append(message(4))
         self.assertEqual(asyncio.run(scan(client,object(),repository))["scanned"],0)
         result = asyncio.run(scan(client,object(),repository,weekly=True))
         self.assertEqual((result["scanned"],result["media_found"]),(1,1))
         self.assertEqual(repository.last_scanned,4)
+        self.assertEqual((repository.scanned_count,repository.excluded_count),(4,1))
 
     def test_interrupted_backfill_resumes_without_skipping_media(self):
         repository = FakeRepository()
@@ -160,10 +170,12 @@ class TelegramImportTests(unittest.TestCase):
         self.assertEqual(repository.cursor,2)
         self.assertFalse(repository.complete)
         self.assertEqual(repository.last_scanned,0)
+        self.assertEqual(repository.scanned_count,2)
         result = asyncio.run(scan(FakeTelegram(messages),object(),repository))
         self.assertEqual(result["scanned"],2)
         self.assertEqual(repository.rows,{1,2,3,4})
         self.assertEqual(repository.last_scanned,4)
+        self.assertEqual(repository.scanned_count,4)
 
     def test_interrupted_weekly_scan_does_not_advance_watermark(self):
         repository = FakeRepository()
@@ -173,9 +185,11 @@ class TelegramImportTests(unittest.TestCase):
         with self.assertRaises(ConnectionError):
             asyncio.run(scan(InterruptedTelegram(messages),object(),repository,weekly=True))
         self.assertEqual(repository.last_scanned,1)
+        self.assertEqual(repository.scanned_count,0)
         result = asyncio.run(scan(FakeTelegram(messages),object(),repository,weekly=True))
         self.assertEqual(result["scanned"],3)
         self.assertEqual(repository.last_scanned,4)
+        self.assertEqual(repository.scanned_count,3)
 
     def test_stable_keys_and_media_scope(self):
         self.assertEqual(batch_id(4465483202),batch_id(4465483202))
@@ -207,6 +221,10 @@ class TelegramImportTests(unittest.TestCase):
         repository.save_output(item,0,receipt,Output(Path("/tmp/example.jpg"),"image/jpeg",0))
         repository.set_expected_outputs(item,1)
         repository.release(item,"test",capacity=True)
+        scanned = message(11)
+        scanned.date = datetime.datetime.now(datetime.timezone.utc)
+        repository.record_message(scanned,backfill=True)
+        repository.finish_scan(11,backfill=False,scanned=2,excluded=1)
 
     def test_pilot_claim_restricts_inventory_ids(self):
         database = ClaimDatabase()

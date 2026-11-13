@@ -134,11 +134,15 @@ class Repository:
                                            getattr(message, "document", None), "id", None),
                      mime, getattr(file, "name", None), getattr(file, "size", None)))
             if backfill:
-                cursor.execute("""UPDATE telegram_channel_state SET backfill_cursor=GREATEST(backfill_cursor,%s)
-                    WHERE channel_id=%s""", (message.id, self.channel_id))
+                cursor.execute("""UPDATE telegram_channel_state SET backfill_cursor=%s,
+                    scanned_message_count=scanned_message_count+1,
+                    excluded_message_count=excluded_message_count+%s
+                    WHERE channel_id=%s AND backfill_cursor<%s""",
+                    (message.id,int(not kind),self.channel_id,message.id))
         return bool(kind)
 
-    def finish_scan(self, snapshot: int, *, backfill: bool) -> None:
+    def finish_scan(self, snapshot: int, *, backfill: bool,
+                    scanned: int, excluded: int) -> None:
         with self.transaction() as cursor:
             if backfill:
                 cursor.execute("""UPDATE telegram_channel_state SET backfill_cursor=%s,
@@ -147,9 +151,12 @@ class Repository:
                     (snapshot, snapshot, self.channel_id, snapshot))
             else:
                 cursor.execute("""UPDATE telegram_channel_state SET last_scanned_message_id=%s,
-                    last_scan_succeeded_at=now() WHERE channel_id=%s AND backfill_complete
+                    last_scan_succeeded_at=now(),
+                    scanned_message_count=scanned_message_count+%s,
+                    excluded_message_count=excluded_message_count+%s
+                    WHERE channel_id=%s AND backfill_complete
                     AND last_scanned_message_id<=%s""",
-                    (snapshot, self.channel_id, snapshot))
+                    (snapshot, scanned, excluded, self.channel_id, snapshot))
             if cursor.rowcount != 1:
                 raise RuntimeError("Scan checkpoint changed concurrently")
 
@@ -319,7 +326,8 @@ class Repository:
                 LEFT JOIN media_run r ON r.run_id=q.run_id
                 WHERE o.channel_id=%s GROUP BY 1""", (self.channel_id,))
             run_states = dict(cursor.fetchall())
-            cursor.execute("""SELECT last_scan_succeeded_at,backfill_complete,last_scanned_message_id
+            cursor.execute("""SELECT last_scan_succeeded_at,backfill_complete,last_scanned_message_id,
+                scanned_message_count,excluded_message_count
                 FROM telegram_channel_state WHERE channel_id=%s""", (self.channel_id,))
             state = cursor.fetchone()
         return {"items": item_states,"archived_original_items":archived_originals,
@@ -329,7 +337,9 @@ class Repository:
                 "run_states":run_states,
                 "last_scan_succeeded_at": state[0].isoformat() if state and state[0] else None,
                 "backfill_complete": state[1] if state else False,
-                "last_scanned_message_id": state[2] if state else 0}
+                "last_scanned_message_id": state[2] if state else 0,
+                "scanned_messages": state[3] if state else 0,
+                "excluded_messages": state[4] if state else 0}
 
     def inventory_summary(self) -> dict:
         """Return bounded, non-sensitive samples for planning a processing pilot."""
@@ -380,10 +390,14 @@ class Repository:
                      (mime_type LIKE 'video/%' AND mime_type<>'video/mp4'))
                 ORDER BY message_id LIMIT 10""", (self.channel_id,))
             special = cursor.fetchall()
+            cursor.execute("""SELECT scanned_message_count,excluded_message_count
+                FROM telegram_channel_state WHERE channel_id=%s""", (self.channel_id,))
+            scan_totals = cursor.fetchone() or (0,0)
         def samples(rows):
             return [dict(zip(("message_id","mime_type","reported_bytes","grouped_id"),row))
                     for row in rows]
         return {"total_items":total,"images":images,"videos":videos,
+                "scanned_messages":scan_totals[0],"excluded_messages":scan_totals[1],
                 "reported_total_bytes":int(bytes_reported),"unknown_size_items":unknown_bytes,
                 "first_message_id":first,"last_message_id":last,
                 "over_25_mib_images":large_images,"over_250_mib_videos":large_videos,
@@ -523,7 +537,7 @@ async def scan(telegram: TelegramClient, channel, repo: Repository, *, weekly: b
             continue
         selected += int(repo.record_message(message,backfill=backfill))
         seen += 1
-    repo.finish_scan(snapshot,backfill=backfill)
+    repo.finish_scan(snapshot,backfill=backfill,scanned=seen,excluded=seen-selected)
     return {"phase":"backfill" if backfill else "weekly","scanned":seen,
             "media_found":selected,"snapshot_max_id":snapshot}
 
