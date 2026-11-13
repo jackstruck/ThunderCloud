@@ -520,13 +520,13 @@ def handoff(repo: Repository, queue: ImportQueue, archive: Archive, item, princi
 
 
 async def scan(telegram: TelegramClient, channel, repo: Repository, *, weekly: bool = False) -> dict:
-    latest = await telegram.get_messages(channel,limit=1)
-    current_max = latest[0].id if latest else 0
     state = repo.state()
     backfill = not state["complete"]
     if not backfill and not weekly:
         return {"phase":"already_inventoried","scanned":0,"media_found":0,
                 "snapshot_max_id":state["last_scanned"]}
+    latest = await telegram.get_messages(channel,limit=1)
+    current_max = latest[0].id if latest else 0
     snapshot = state["snapshot"] if backfill and state["snapshot"] is not None else current_max
     cursor = state["cursor"] if backfill else state["last_scanned"]
     repo.begin_scan(snapshot,backfill=backfill)

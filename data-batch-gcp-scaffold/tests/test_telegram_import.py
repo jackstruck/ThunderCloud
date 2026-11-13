@@ -59,9 +59,11 @@ class FakeRepository:
 class FakeTelegram:
     def __init__(self, messages):
         self.messages = messages
+        self.latest_reads = 0
 
     async def get_messages(self, _channel, limit):
         assert limit == 1
+        self.latest_reads += 1
         return self.messages[-1:] if self.messages else []
 
     async def iter_messages(self, _channel, *, min_id, max_id, reverse, wait_time):
@@ -157,8 +159,10 @@ class TelegramImportTests(unittest.TestCase):
         self.assertEqual((repository.scanned_count,repository.excluded_count),(3,1))
         client.messages.append(message(4))
         self.assertEqual(asyncio.run(scan(client,object(),repository))["scanned"],0)
+        self.assertEqual(client.latest_reads,1)
         result = asyncio.run(scan(client,object(),repository,weekly=True))
         self.assertEqual((result["scanned"],result["media_found"]),(1,1))
+        self.assertEqual(client.latest_reads,2)
         self.assertEqual(repository.last_scanned,4)
         self.assertEqual((repository.scanned_count,repository.excluded_count),(4,1))
 
