@@ -12,6 +12,8 @@ Image v10 moved the completed-inventory check ahead of Telegram's latest-message
 
 Image v11 adds automatic retirement of the temporary six-hour trigger. When the VM has stopped, its controller reads only `telegram_channel_state` and `telegram_media_item` through a dedicated Cloud SQL IAM user. It pauses `face-telegram-backfill` only when the historical scan is complete and no item is pending, leased, or archived. The controller has one project-level custom permission, `cloudscheduler.jobs.pause`, because Cloud Scheduler does not support job-level IAM conditions. A live Cloud Run override using that service account returned `handoff_complete False` while items remained, confirming the read-only DB path. A second live override paused a temporary far-future Cloud Scheduler job; that test job was then deleted and both production schedules remained enabled. The production completion transition awaits historical handoff. Terraform ignores the operational `paused` field so a later apply will not silently resume the retired trigger. Images v9 and v10 remain protected for rollback; the running VM still uses v9 until it restarts.
 
+For a fresh deployment, apply Terraform to create the controller SQL IAM user, then apply its read-only SQL grants with `PYTHONPATH=/tmp/telegram-bootstrap /tmp/telegram-env/bin/python data-batch-gcp-scaffold/scripts/grant_telegram_controller.py --controller-user face-telegram-control@teak-banner-dome.iam` from the repository root. This grant step has run successfully in production. Verify that the two Telegram schedules are enabled before leaving the backfill unattended.
+
 ## Fixed decisions
 
 | Item | Required behavior |
