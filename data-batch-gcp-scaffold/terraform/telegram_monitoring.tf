@@ -125,15 +125,19 @@ resource "google_monitoring_alert_policy" "telegram_disk_full" {
 
   conditions {
     display_name = "Telegram importer VM disk usage exceeded 80 percent"
-    condition_threshold {
-      filter          = "resource.type=\"gce_instance\" AND metric.type=\"compute.googleapis.com/guest/disk/percent_used\" AND metric.labels.instance_name=\"face-telegram-import\""
-      comparison      = "COMPARISON_GT"
-      threshold_value = 80
-      duration        = "300s"
-      aggregations {
-        alignment_period   = "60s"
-        per_series_aligner = "ALIGN_MAX"
-      }
+    condition_matched_log {
+      filter = <<-EOT
+        resource.type="gce_instance"
+        labels.instance_name="face-telegram-import"
+        jsonPayload.message:"telegram_scratch_disk_high"
+      EOT
+    }
+  }
+
+  alert_strategy {
+    auto_close = "86400s"
+    notification_rate_limit {
+      period = "3600s"
     }
   }
 

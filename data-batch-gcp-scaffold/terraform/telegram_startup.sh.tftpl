@@ -7,6 +7,10 @@ metadata() {
 }
 
 finish() {
+  if [[ -n "$${monitor_pid:-}" ]]; then
+    kill "$monitor_pid" 2>/dev/null || true
+    wait "$monitor_pid" 2>/dev/null || true
+  fi
   shutdown -h now
 }
 trap finish EXIT
@@ -39,6 +43,17 @@ fi
 mount "$disk" /mnt/disks/telegram
 mkdir -p /mnt/disks/telegram/scratch /mnt/disks/telegram/docker-config
 chown -R 10001:10001 /mnt/disks/telegram/scratch
+disk_monitor() {
+  while true; do
+    used="$(df -P /mnt/disks/telegram | awk 'NR==2 {gsub("%", "", $5); print $5}')"
+    if [[ "$used" =~ ^[0-9]+$ ]] && (( used >= 80 )); then
+      echo "telegram_scratch_disk_high used_percent=$used" >&2
+    fi
+    sleep 300
+  done
+}
+disk_monitor &
+monitor_pid=$!
 export DOCKER_CONFIG=/mnt/disks/telegram/docker-config
 docker-credential-gcr configure-docker --registries ${region}-docker.pkg.dev
 docker pull "$image"
