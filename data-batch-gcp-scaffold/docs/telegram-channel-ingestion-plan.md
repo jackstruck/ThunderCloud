@@ -14,6 +14,8 @@ Image v11 adds automatic retirement of the temporary six-hour trigger. When the 
 
 The previous scratch-disk alert used a guest disk metric that had no time series for this COS VM. The startup script now checks scratch disk usage every five minutes and emits `telegram_scratch_disk_high` at 80 percent; the deployed log-matching alert watches that event. The revised startup metadata was applied in place while the VM remained running, so the monitor begins on its next normal boot. Terraform's refreshed plan then changed only the alert policy, with no VM replacement. Verify the monitor's first live log entry after that boot; until then, the importer also stops an item before the scratch disk is too full for its conversion.
 
+The VM runtime error alert now also matches the importer's explicit `transient_failure`, `media_needs_review`, and `low_disk` events plus tracebacks. Startup-script entries observed in Cloud Logging were `INFO`, so a severity-only filter could miss such failures. The alert change was applied in place without touching the VM.
+
 For a fresh deployment, apply Terraform to create the controller SQL IAM user, then apply its read-only SQL grants with `PYTHONPATH=/tmp/telegram-bootstrap /tmp/telegram-env/bin/python data-batch-gcp-scaffold/scripts/grant_telegram_controller.py --controller-user face-telegram-control@teak-banner-dome.iam` from the repository root. This grant step has run successfully in production. Verify that the two Telegram schedules are enabled before leaving the backfill unattended.
 
 ## Fixed decisions
