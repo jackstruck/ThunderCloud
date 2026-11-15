@@ -1,0 +1,8 @@
+# Patch the deployed console image without changing its runtime dependencies.
+ARG CONSOLE_IMAGE=us-central1-docker.pkg.dev/teak-banner-dome/face-batch-worker/console@sha256:5f2450957096e5a817b3c16d3697cb65e2234fa2e2bbfcad981b19bf24373f2f
+FROM ${CONSOLE_IMAGE}
+
+USER root
+COPY data-batch-gcp-scaffold/worker /app/worker
+COPY data-batch-gcp-scaffold/worker /opt/venv/lib/python3.12/site-packages/worker
+USER console

@@ -15,7 +15,6 @@ resource "google_monitoring_alert_policy" "telegram_vm_error" {
         labels.instance_name="face-telegram-import"
         (severity>=ERROR OR
          jsonPayload.message:"transient_failure" OR
-         jsonPayload.message:"media_needs_review" OR
          jsonPayload.message:"low_disk" OR
          jsonPayload.message:"Traceback")
       EOT

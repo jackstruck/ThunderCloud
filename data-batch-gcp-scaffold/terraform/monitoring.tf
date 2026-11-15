@@ -31,8 +31,9 @@ resource "google_monitoring_alert_policy" "cloud_run_execution_error" {
     condition_matched_log {
       filter = <<-EOT
         resource.type="cloud_run_job"
-        resource.labels.job_name=("face-interactive-gpu" OR "face-ingest-drain")
-        severity>=ERROR
+        ((resource.labels.job_name="face-interactive-gpu" AND severity>=ERROR) OR
+         (resource.labels.job_name="face-ingest-drain" AND
+          textPayload:"Traceback" AND NOT textPayload:"53300"))
       EOT
     }
   }

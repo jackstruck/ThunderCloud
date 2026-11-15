@@ -194,7 +194,12 @@ class Repository:
                 AND lease_owner=%s AND state='leased'""",
                 (self.channel_id,item["message_id"],item["index"],item["owner"]))
             if cursor.rowcount != 1:
-                raise RuntimeError("Telegram item lease was lost")
+                cursor.execute("""SELECT state FROM telegram_media_item
+                    WHERE channel_id=%s AND message_id=%s AND attachment_index=%s""",
+                    (self.channel_id,item["message_id"],item["index"]))
+                row = cursor.fetchone()
+                if row is None or row[0] != "queued":
+                    raise RuntimeError("Telegram item lease was lost")
 
     def save_original(self, item, receipt) -> None:
         with self.transaction() as cursor:

@@ -156,3 +156,48 @@ def test_dispatcher_yields_at_runtime_limit_with_pending_work():
                         clock=lambda: elapsed[0], sleep=sleep)
     assert queue.dispatch.call_count == 2
     assert elapsed[0] == 7
+
+
+def test_database_capacity_retry_recovers_without_losing_dispatch():
+    from pg8000.exceptions import DatabaseError
+    from worker.ingest_drain import retry_database_capacity
+
+    elapsed = [0]
+    attempts = [0]
+
+    def acquire():
+        attempts[0] += 1
+        if attempts[0] < 3:
+            raise DatabaseError({"C": "53300", "M": "connection slots full"})
+        return "dispatch-owner"
+
+    assert retry_database_capacity(acquire, wait_seconds=20,
+                                   clock=lambda: elapsed[0],
+                                   sleep=lambda seconds: elapsed.__setitem__(0, elapsed[0] + seconds)) == "dispatch-owner"
+    assert attempts[0] == 3
+    assert elapsed[0] == 10
+
+
+def test_database_capacity_retry_yields_to_next_schedule():
+    from pg8000.exceptions import DatabaseError
+    from worker.ingest_drain import retry_database_capacity
+
+    elapsed = [0]
+
+    def full():
+        raise DatabaseError({"C": "53300", "M": "connection slots full"})
+
+    assert retry_database_capacity(full, wait_seconds=6,
+                                   clock=lambda: elapsed[0],
+                                   sleep=lambda seconds: elapsed.__setitem__(0, elapsed[0] + seconds)) is None
+    assert elapsed[0] == 6
+
+
+def test_database_capacity_retry_does_not_hide_other_sql_errors():
+    import pytest
+    from pg8000.exceptions import DatabaseError
+    from worker.ingest_drain import retry_database_capacity
+
+    with pytest.raises(DatabaseError):
+        retry_database_capacity(lambda: (_ for _ in ()).throw(
+            DatabaseError({"C": "42P01", "M": "missing table"})), wait_seconds=1)

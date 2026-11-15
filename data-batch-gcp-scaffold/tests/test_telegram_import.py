@@ -7,9 +7,10 @@ import os
 import subprocess
 import tempfile
 import unittest
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from PIL import Image
 
@@ -149,6 +150,18 @@ def message(ident, kind="photo"):
 
 
 class TelegramImportTests(unittest.TestCase):
+    def test_heartbeat_accepts_item_queued_just_before_tick(self):
+        repository = Repository(ReceiptDatabase(),4465483202)
+        item = {"message_id":905,"index":0,"owner":"00000000-0000-0000-0000-000000000001"}
+        cursor = Mock(rowcount=0)
+        cursor.fetchone.return_value = ("queued",)
+        with patch.object(repository,"transaction",return_value=nullcontext(cursor)):
+            repository.heartbeat(item)
+        cursor.fetchone.return_value = ("leased",)
+        with patch.object(repository,"transaction",return_value=nullcontext(cursor)):
+            with self.assertRaisesRegex(RuntimeError,"lease was lost"):
+                repository.heartbeat(item)
+
     def test_backfill_and_weekly_watermark(self):
         repository = FakeRepository()
         client = FakeTelegram([message(1),message(2,"video"),message(3,"text")])
@@ -214,6 +227,28 @@ class TelegramImportTests(unittest.TestCase):
             outputs = video_outputs(video,root)
             self.assertEqual(len(outputs),1)
             self.assertEqual(outputs[0].content_type,"video/mp4")
+
+    def test_reserved_h264_color_metadata_is_remuxed(self):
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            clean = root / "clean.mp4"
+            source = root / "reserved.mp4"
+            subprocess.run(["ffmpeg","-v","error","-f","lavfi","-i",
+                            "testsrc=size=64x64:rate=4","-t","1","-c:v","libx264",
+                            "-pix_fmt","yuv420p",str(clean)],check=True,capture_output=True)
+            subprocess.run(["ffmpeg","-v","error","-i",str(clean),"-c","copy",
+                            "-bsf:v","h264_metadata=colour_primaries=3:"
+                            "transfer_characteristics=3:matrix_coefficients=3",str(source)],
+                           check=True,capture_output=True)
+            outputs = video_outputs(source,root)
+            self.assertEqual(len(outputs),1)
+            self.assertNotEqual(outputs[0].path,source)
+            self.assertEqual(outputs[0].content_type,"video/mp4")
+            metadata = subprocess.run(["ffprobe","-v","error","-select_streams","v:0",
+                                       "-show_entries","stream=color_space,color_primaries,color_transfer",
+                                       "-of","json",str(outputs[0].path)],check=True,
+                                      capture_output=True,text=True)
+            self.assertNotIn("reserved",metadata.stdout)
 
     def test_receipt_checkpoint_queries_bind_all_values(self):
         repository = Repository(ReceiptDatabase(),4465483202)

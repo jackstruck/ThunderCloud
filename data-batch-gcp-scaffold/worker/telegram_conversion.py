@@ -131,7 +131,19 @@ def encode_range(source: Path, work: Path, start: float, end: float, tag: str) -
 def video_outputs(source: Path, work: Path) -> list[Output]:
     info = inspect_video(source)
     duration = info["duration"]
-    if source.suffix.lower() == ".mp4" and source.stat().st_size <= MAX_VIDEO_BYTES and duration <= MAX_VIDEO_SECONDS:
+    video_stream = next(stream for stream in info["streams"] if stream.get("codec_type") == "video")
+    # Reserved VUI colour values make FFmpeg 7 reject otherwise decodable H.264/HEVC.
+    # Clear only that invalid metadata; the remux leaves encoded frames untouched.
+    metadata_filter = {"h264": "h264_metadata", "hevc": "hevc_metadata"}.get(
+        video_stream.get("codec_name"))
+    if metadata_filter and any(video_stream.get(field) == "reserved" for field in
+                               ("color_space", "color_transfer", "color_primaries")):
+        metadata_filter += ("=colour_primaries=2:transfer_characteristics=2:"
+                            "matrix_coefficients=2")
+    else:
+        metadata_filter = None
+    if (source.suffix.lower() == ".mp4" and source.stat().st_size <= MAX_VIDEO_BYTES
+            and duration <= MAX_VIDEO_SECONDS and metadata_filter is None):
         try:
             verify_video(source)
             return [Output(source, "video/mp4", 0)]
@@ -140,9 +152,11 @@ def video_outputs(source: Path, work: Path) -> list[Output]:
     if duration <= MAX_VIDEO_SECONDS:
         remux = work / "remux.mp4"
         try:
-            run("ffmpeg", "-nostdin", "-v", "error", "-y", "-i", str(source),
-                "-map", "0:v:0", "-map", "0:a:0?", "-c", "copy",
-                "-movflags", "+faststart", str(remux))
+            args = ["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", str(source),
+                    "-map", "0:v:0", "-map", "0:a:0?", "-c", "copy"]
+            if metadata_filter:
+                args.extend(["-bsf:v", metadata_filter])
+            run(*args, "-movflags", "+faststart", str(remux))
             if remux.stat().st_size <= MAX_VIDEO_BYTES:
                 verify_video(remux)
                 return [Output(remux, "video/mp4", 0)]

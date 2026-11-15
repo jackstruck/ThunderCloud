@@ -551,7 +551,7 @@ resource "google_cloud_scheduler_job" "ingest_reconciliation" {
   region      = var.region
   name        = "face-ingest-reconciliation"
   description = "Recover durable Phase 1 work left queued after an invocation failure."
-  schedule    = "*/2 * * * *"
+  schedule    = "*/5 * * * *"
   time_zone   = "Etc/UTC"
   http_target {
     http_method = "POST"

@@ -21,6 +21,35 @@ from .storage import StorageRepository, load_configured_csek
 from .telemetry import configure_logging
 
 
+def retry_database_capacity(action, *, wait_seconds=90, clock=time.monotonic,
+                            sleep=time.sleep):
+    """Yield briefly when Cloud SQL's connection slots are full.
+
+    Queue and maintenance state is durable, so a scheduled job can exit cleanly
+    after this window and retry on the next invocation.
+    """
+    deadline = clock() + wait_seconds
+    while True:
+        try:
+            return action()
+        except Exception as error:
+            current = error
+            for _ in range(3):
+                if any(isinstance(arg, dict) and arg.get("C") == "53300"
+                       for arg in getattr(current, "args", ())):
+                    break
+                current = getattr(current, "orig", None) or getattr(current, "__cause__", None)
+                if current is None:
+                    raise
+            else:
+                raise
+            remaining = deadline - clock()
+            if remaining <= 0:
+                logging.getLogger(__name__).warning("database_connection_capacity")
+                return None
+            sleep(min(5, remaining))
+
+
 def drain(
     repository,
     storage,
@@ -127,8 +156,9 @@ def main() -> None:
     owner = None
     try:
         if os.getenv("FACE_INGEST_MODE", "drain") == "maintenance":
-            maintain(MaintenanceRepository(database), storage)
-        owner = queue.acquire_dispatch()
+            retry_database_capacity(lambda: maintain(MaintenanceRepository(database), storage))
+            return
+        owner = retry_database_capacity(queue.acquire_dispatch)
         if owner is None:
             return
         invokers = {mode: CloudRunJobInvoker(
@@ -148,7 +178,7 @@ def main() -> None:
     finally:
         try:
             if owner is not None:
-                queue.release_dispatch(owner)
+                retry_database_capacity(lambda: queue.release_dispatch(owner))
         finally:
             database.close()
 
