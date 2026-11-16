@@ -1,0 +1,4 @@
+*
+!data-batch-gcp-scaffold/
+!data-batch-gcp-scaffold/worker/
+!data-batch-gcp-scaffold/worker/db.py

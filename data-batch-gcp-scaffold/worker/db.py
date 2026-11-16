@@ -2,12 +2,30 @@ from __future__ import annotations
 
 import os
 import threading
+import time
 from dataclasses import dataclass
 from typing import Any
 
 
 def pgvector(vector) -> str:
     return "[" + ",".join(format(float(value), ".9g") for value in vector) + "]"
+
+
+def retry_connection_capacity(connect, *, timeout=90, clock=time.monotonic,
+                              sleep=time.sleep):
+    """Wait for a Cloud SQL slot before failing an already-admitted run."""
+    deadline = clock() + timeout
+    while True:
+        try:
+            return connect()
+        except Exception as error:
+            if not any(isinstance(arg, dict) and arg.get("C") == "53300"
+                       for arg in getattr(error, "args", ())):
+                raise
+            remaining = deadline - clock()
+            if remaining <= 0:
+                raise
+            sleep(min(5, remaining))
 
 
 @dataclass(frozen=True)
@@ -41,14 +59,14 @@ class Database:
         with self._lock:
             if self._connector is None:
                 self._connector = Connector(refresh_strategy="LAZY")
-        return self._connector.connect(
+        return retry_connection_capacity(lambda: self._connector.connect(
             self.instance,
             "pg8000",
             user=self.user,
             db=self.database,
             enable_iam_auth=True,
             ip_type=(IPTypes.PRIVATE if self.ip_type == "PRIVATE" else IPTypes.PUBLIC),
-        )
+        ))
 
     def connect(self):
         # Gunicorn creates the application after fork. Also discard inherited pool

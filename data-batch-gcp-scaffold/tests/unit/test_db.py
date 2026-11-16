@@ -4,7 +4,26 @@ from unittest.mock import Mock, patch
 
 import pytest
 
-from worker.db import Database
+from worker.db import Database, retry_connection_capacity
+
+
+def test_database_connection_capacity_recovers_without_failing_run():
+    attempts = 0
+    now = [0]
+
+    def connect():
+        nonlocal attempts
+        attempts += 1
+        if attempts < 3:
+            raise RuntimeError({"C": "53300"})
+        return "connected"
+
+    def sleep(seconds):
+        now[0] += seconds
+
+    assert retry_connection_capacity(connect, clock=lambda: now[0], sleep=sleep) == "connected"
+    assert attempts == 3
+    assert now[0] == 10
 
 
 def test_database_selects_private_connector_path():

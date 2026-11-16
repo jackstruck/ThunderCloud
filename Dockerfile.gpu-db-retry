@@ -1,0 +1,6 @@
+# Patch the deployed GPU image without rebuilding CUDA and model dependencies.
+FROM us-central1-docker.pkg.dev/teak-banner-dome/face-batch-worker/worker@sha256:8b5033959d102d13f5889cad8d3ce233c48c0051c6916e7554f9223476906292
+
+USER root
+COPY data-batch-gcp-scaffold/worker/db.py /app/worker/db.py
+USER worker
