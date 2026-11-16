@@ -132,7 +132,9 @@ def dispatch_until_idle(queue, repository, fetch, invokers, *, deadline, clock=t
 
 
 def main() -> None:
-    deadline = time.monotonic() + 840
+    # Leave enough of the 900-second Cloud Run task limit for connection
+    # retries, releasing the dispatcher lease, and container shutdown.
+    deadline = time.monotonic() + 600
     configure_logging()
     settings = Settings.from_env()
     settings.validate()

@@ -392,10 +392,13 @@ class TelegramImportTests(unittest.TestCase):
 
         def request(_session, method, url, **kwargs):
             calls.append((method,url))
+            if url.endswith("/operations/test-operation"):
+                return {"status":"DONE"}
             if method == "GET":
                 return {"status":"TERMINATED","metadata":metadata}
             if url.endswith("/setMetadata"):
                 metadata["items"] = kwargs["json"]["items"]
+                return {"name":"test-operation"}
             return {}
 
         env = {"FACE_PROJECT_ID":"teak-banner-dome","FACE_TELEGRAM_ZONE":"us-central1-a",
@@ -409,6 +412,12 @@ class TelegramImportTests(unittest.TestCase):
         self.assertEqual(sum(url.endswith("/start") for _,url in calls),1)
         self.assertEqual(dict((item["key"],item["value"]) for item in metadata["items"])[
             "telegram-run-mode"],"status")
+
+    def test_controller_reports_failed_metadata_operation(self):
+        with patch.object(telegram_controller,"request_json",return_value={
+                "status":"DONE","error":{"errors":[{"code":"SERVICE_ACCOUNT_ACCESS_DENIED"}]}}):
+            with self.assertRaisesRegex(RuntimeError,"SERVICE_ACCOUNT_ACCESS_DENIED"):
+                telegram_controller.wait_operation(object(),"projects/p/zones/z","op")
 
     def test_scheduled_backfill_pauses_after_handoff(self):
         calls = []

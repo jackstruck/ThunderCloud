@@ -33,6 +33,19 @@ def wait_metadata(session, url: str, expected: dict[str, str]) -> None:
     raise TimeoutError("Telegram VM run mode update did not become visible")
 
 
+def wait_operation(session, zone: str, operation: str) -> None:
+    """Surface asynchronous Compute Engine errors before waiting for metadata."""
+    url = f"https://compute.googleapis.com/compute/v1/{zone}/operations/{operation}"
+    for _ in range(60):
+        result = request_json(session,"GET",url)
+        if result.get("status") == "DONE":
+            if result.get("error"):
+                raise RuntimeError(f"Telegram VM metadata update failed: {result['error']}")
+            return
+        time.sleep(2)
+    raise TimeoutError("Telegram VM metadata update did not finish")
+
+
 def historical_handoff_complete() -> bool:
     """A finished scan and no claimable or leased history permit weekly-only operation."""
     database = Database(os.environ["FACE_CLOUD_SQL_INSTANCE"], os.environ["FACE_DB_USER"],
@@ -88,9 +101,10 @@ def start(mode: str, pilot_ids: list[int] | None = None, *, scheduled: bool = Fa
     items["telegram-run-mode"] = mode
     if mode == "pilot":
         items["telegram-pilot-message-ids"] = ",".join(str(value) for value in pilot_ids)
-    request_json(session,"POST",url+"/setMetadata",json={
+    operation = request_json(session,"POST",url+"/setMetadata",json={
         "fingerprint":metadata["fingerprint"],
         "items":[{"key":key,"value":value} for key,value in sorted(items.items())]})
+    wait_operation(session,f"projects/{project}/zones/{zone}",operation["name"])
     wait_metadata(session,url,{"telegram-run-mode":mode,
                                **({"telegram-pilot-message-ids":items["telegram-pilot-message-ids"]}
                                   if mode == "pilot" else {})})

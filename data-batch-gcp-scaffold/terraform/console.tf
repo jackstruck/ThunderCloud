@@ -336,7 +336,7 @@ resource "google_cloud_run_v2_job" "ingest_drain" {
     template {
       service_account = google_service_account.console[0].email
       timeout         = "900s"
-      max_retries     = 2
+      max_retries     = 0
       containers {
         name    = "worker"
         image   = var.console_image

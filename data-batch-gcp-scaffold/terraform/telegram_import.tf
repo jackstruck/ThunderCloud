@@ -225,6 +225,13 @@ resource "google_project_iam_member" "telegram_controller_vm" {
   }
 }
 
+resource "google_service_account_iam_member" "telegram_controller_vm_act_as" {
+  count              = local.telegram_runtime_enabled ? 1 : 0
+  service_account_id = google_service_account.telegram_import.id
+  role               = "roles/iam.serviceAccountUser"
+  member             = google_service_account.telegram_controller[0].member
+}
+
 resource "google_project_iam_member" "telegram_controller_logging" {
   count   = local.telegram_runtime_enabled ? 1 : 0
   project = var.project_id
@@ -319,7 +326,8 @@ resource "google_cloud_run_v2_job" "telegram_controller" {
     }
   }
   depends_on = [google_project_iam_member.telegram_controller_sql,
-  google_project_iam_member.telegram_controller_pause]
+    google_project_iam_member.telegram_controller_pause,
+  google_service_account_iam_member.telegram_controller_vm_act_as]
 }
 
 resource "google_service_account" "telegram_scheduler" {

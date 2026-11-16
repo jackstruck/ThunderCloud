@@ -13,7 +13,7 @@ resource "google_monitoring_alert_policy" "telegram_vm_error" {
       filter = <<-EOT
         resource.type="gce_instance"
         labels.instance_name="face-telegram-import"
-        (severity>=ERROR OR
+        ((severity>=ERROR AND NOT textPayload:"Error watching metadata: context canceled") OR
          jsonPayload.message:"transient_failure" OR
          jsonPayload.message:"low_disk" OR
          jsonPayload.message:"Traceback")
