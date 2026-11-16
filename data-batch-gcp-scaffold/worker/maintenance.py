@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import uuid
+import random
+import time
 from dataclasses import dataclass
 
 from google.api_core.exceptions import GoogleAPIError, NotFound
@@ -25,6 +27,12 @@ class MaintenanceRepository:
         connection = self.database.connect()
         cursor = connection.cursor()
         try:
+            # Several maintenance jobs can be invoked at once. Only one may
+            # sweep media_run; other jobs can still drain cleanup leases.
+            cursor.execute("SELECT pg_try_advisory_xact_lock(8675311)")
+            if not cursor.fetchone()[0]:
+                connection.commit()
+                return 0
             cursor.execute(
                 """UPDATE media_run SET state = 'expired', cancel_requested = true,
                           outcome = NULL, retryable = false,
@@ -234,8 +242,20 @@ class MaintenanceRepository:
             connection.close()
 
 
+def expire_runs_with_retry(repository, *, sleep=time.sleep) -> int:
+    for attempt in range(4):
+        try:
+            return repository.expire_runs()
+        except Exception as error:
+            if (not any(isinstance(arg, dict) and arg.get("C") == "40P01"
+                        for arg in getattr(error, "args", ())) or attempt == 3):
+                raise
+            sleep(random.uniform(0.25, 0.75) * (attempt + 1))
+    raise AssertionError("unreachable")
+
+
 def maintain(repository, storage) -> dict[str, int]:
-    expired = repository.expire_runs()
+    expired = expire_runs_with_retry(repository)
     for run_id, object_name in repository.unresolved_uploads():
         try:
             generation = storage.temporary_generation(object_name)

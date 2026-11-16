@@ -1,6 +1,6 @@
 from google.api_core.exceptions import NotFound
 
-from worker.maintenance import CleanupObject, maintain
+from worker.maintenance import CleanupObject, expire_runs_with_retry, maintain
 
 
 class Repository:
@@ -60,6 +60,23 @@ def test_maintenance_expires_and_deletes_exact_generation():
     }
     assert storage.calls == [("submissions-temporary/run/a.jpg", 7)]
     assert repository.finished[0][1] is None
+
+
+def test_expiration_retries_deadlock_on_fresh_transaction():
+    class DeadlockingRepository:
+        attempts = 0
+
+        def expire_runs(self):
+            self.attempts += 1
+            if self.attempts < 3:
+                raise RuntimeError({"C": "40P01"})
+            return 2
+
+    repository = DeadlockingRepository()
+    sleeps = []
+    assert expire_runs_with_retry(repository, sleep=sleeps.append) == 2
+    assert repository.attempts == 3
+    assert len(sleeps) == 2
 
 
 def test_missing_object_is_idempotent_success():
