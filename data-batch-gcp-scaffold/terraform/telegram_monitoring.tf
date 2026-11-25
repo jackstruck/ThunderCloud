@@ -91,6 +91,36 @@ resource "google_monitoring_alert_policy" "telegram_controller_error" {
   depends_on = [google_project_service.apis["monitoring.googleapis.com"]]
 }
 
+resource "google_monitoring_alert_policy" "telegram_backfill_stalled" {
+  count                 = local.telegram_runtime_enabled ? 1 : 0
+  project               = var.project_id
+  display_name          = "Telegram historical backfill stalled for 24 hours"
+  combiner              = "OR"
+  severity              = "ERROR"
+  notification_channels = local.face_batch_notification_channels
+  user_labels           = var.labels
+
+  conditions {
+    display_name = "Due Telegram media has no queue handoff for 24 hours"
+    condition_matched_log {
+      filter = <<-EOT
+        resource.type="cloud_run_job"
+        resource.labels.job_name="face-telegram-control-backfill"
+        textPayload:"telegram_backfill_stalled"
+      EOT
+    }
+  }
+
+  alert_strategy {
+    auto_close = "86400s"
+    notification_rate_limit {
+      period = "86400s"
+    }
+  }
+
+  depends_on = [google_project_service.apis["monitoring.googleapis.com"]]
+}
+
 resource "google_monitoring_alert_policy" "telegram_vm_overdue" {
   count                 = local.telegram_runtime_enabled ? 1 : 0
   project               = var.project_id

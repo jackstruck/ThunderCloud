@@ -20,7 +20,7 @@ from google.api_core.exceptions import PreconditionFailed
 from google.cloud import secretmanager, storage
 from telethon import TelegramClient
 from telethon.errors import (AuthKeyUnregisteredError, FileReferenceExpiredError,
-                             FloodWaitError, SessionRevokedError, UserDeactivatedError,
+                             FloodPremiumWaitError, FloodWaitError, SessionRevokedError, UserDeactivatedError,
                              UserDeactivatedBanError)
 from telethon.sessions import StringSession
 
@@ -297,6 +297,15 @@ class Repository:
                 (state,attempts,delay,code,self.channel_id,item["message_id"],item["index"],item["owner"]))
             if cursor.rowcount != 1:
                 raise RuntimeError("Telegram item lease was lost before failure checkpoint")
+
+    def defer_downloads(self, seconds: int) -> None:
+        """Apply Telegram's account-wide download cooldown to unarchived items."""
+        with self.transaction() as cursor:
+            cursor.execute("""UPDATE telegram_media_item
+                SET next_attempt_at=GREATEST(next_attempt_at,
+                    now()+(%s * interval '1 second'))
+                WHERE channel_id=%s AND state='pending'
+                  AND original_object_name IS NULL""", (seconds,self.channel_id))
 
     def counts(self) -> dict:
         with self.transaction() as cursor:
@@ -629,6 +638,25 @@ async def process_item(telegram: TelegramClient, channel, repo: Repository,
             shutil.rmtree(work,ignore_errors=True)
 
 
+def checkpoint_flood_wait(repo: Repository, item: dict,
+                          error: FloodWaitError | FloodPremiumWaitError) -> None:
+    # Telegram's download limit applies to the user account, not to one file.
+    # Neither this item nor its peers should exhaust the five-attempt review limit.
+    server_seconds = int(error.seconds)
+    seconds = max(60,server_seconds)
+    repo.release(item,"flood_wait",capacity=True,retry_seconds=seconds)
+    repo.defer_downloads(seconds)
+    log_item_event("flood_wait",item,alert=False,retry_seconds=seconds,
+                   server_wait_seconds=server_seconds,error_type=type(error).__name__)
+
+
+def create_telegram_client(session: str, api_id: int, api_hash: str) -> TelegramClient:
+    # Telethon retries file-part requests in place for short waits. This keeps
+    # already downloaded bytes instead of restarting the file after every wait.
+    return TelegramClient(StringSession(session),api_id,api_hash,receive_updates=False,
+                          flood_sleep_threshold=300,raise_last_call_error=True)
+
+
 async def main_async(args) -> None:
     project = os.getenv("FACE_PROJECT_ID","teak-banner-dome")
     channel_id = int(secret(project,"channel-id"))
@@ -647,8 +675,7 @@ async def main_async(args) -> None:
         api_id = int(secret(project,"api-id"))
         api_hash = secret(project,"api-hash")
         session = secret(project,"session")
-        telegram = TelegramClient(StringSession(session),api_id,api_hash,receive_updates=False,
-                                  flood_sleep_threshold=0)
+        telegram = create_telegram_client(session,api_id,api_hash)
         await telegram.connect()
         try:
             if not await telegram.is_user_authorized():
@@ -691,9 +718,8 @@ async def main_async(args) -> None:
                     repo.release(item,"low_disk",capacity=True)
                     log_item_event("low_disk",item)
                     break
-                except FloodWaitError as error:
-                    repo.release(item,"flood_wait",retry_seconds=error.seconds)
-                    log_item_event("flood_wait",item,alert=False,retry_seconds=error.seconds)
+                except (FloodWaitError,FloodPremiumWaitError) as error:
+                    checkpoint_flood_wait(repo,item,error)
                     break
                 except NeedsReview:
                     repo.release(item,"media_needs_review",terminal=True)

@@ -187,7 +187,11 @@ resource "google_compute_instance" "telegram" {
     principal    = var.developer_email
   })
   lifecycle {
-    ignore_changes = [metadata["telegram-run-mode"], metadata["telegram-pilot-message-ids"]]
+    ignore_changes = [
+      boot_disk[0].initialize_params[0].image,
+      metadata["telegram-run-mode"],
+      metadata["telegram-pilot-message-ids"],
+    ]
   }
   depends_on = [
     google_storage_bucket_iam_member.telegram_archive,
@@ -352,7 +356,7 @@ resource "google_cloud_scheduler_job" "telegram" {
   region      = var.region
   name        = "face-telegram-${each.key}"
   description = each.key == "weekly" ? "Monday Telegram new-media scan" : "Temporary Telegram history backfill resume"
-  schedule    = each.key == "weekly" ? "0 3 * * MON" : "0 */6 * * *"
+  schedule    = each.key == "weekly" ? "0 3 * * MON" : "0 * * * *"
   time_zone   = "Etc/UTC"
   paused      = false
   lifecycle {

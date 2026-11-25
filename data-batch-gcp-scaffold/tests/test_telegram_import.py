@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import datetime
 import hashlib
+import io
 import os
 import subprocess
 import tempfile
@@ -13,9 +14,11 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from PIL import Image
+from telethon.errors import FloodPremiumWaitError, FloodWaitError
 
 from worker.telegram_conversion import Output, image_outputs, video_outputs
-from worker.telegram_import import Archive, Repository, batch_id, classify, output_key, process_item, scan
+from worker.telegram_import import (Archive, Repository, batch_id, checkpoint_flood_wait,
+                                    classify, create_telegram_client, output_key, process_item, scan)
 from worker import telegram_controller
 from worker.telegram_controller import start
 
@@ -150,6 +153,31 @@ def message(ident, kind="photo"):
 
 
 class TelegramImportTests(unittest.TestCase):
+    def test_both_flood_waits_pause_downloads_without_consuming_item_attempts(self):
+        class Repo:
+            def __init__(self): self.calls = []
+            def release(self, item, code, **kwargs): self.calls.append(("release",item,code,kwargs))
+            def defer_downloads(self, seconds): self.calls.append(("defer",seconds))
+
+        item = {"message_id": 6475,"index": 0,"attempts": 4}
+        for error_type in (FloodWaitError,FloodPremiumWaitError):
+            repo = Repo()
+            with patch("sys.stdout",new_callable=io.StringIO) as stdout:
+                checkpoint_flood_wait(repo,item,error_type(None,120))
+            self.assertEqual(repo.calls,[("release",item,"flood_wait",
+                                          {"capacity":True,"retry_seconds":120}),
+                                         ("defer",120)])
+            self.assertIn('"event": "flood_wait"',stdout.getvalue())
+            self.assertNotIn("transient_failure",stdout.getvalue())
+
+    def test_telegram_client_waits_inside_partial_download_and_preserves_error_type(self):
+        with patch("worker.telegram_import.StringSession",return_value="session") as string_session, \
+             patch("worker.telegram_import.TelegramClient",return_value=object()) as client:
+            create_telegram_client("test-session",123,"test-hash")
+        string_session.assert_called_once_with("test-session")
+        client.assert_called_once_with("session",123,"test-hash",receive_updates=False,
+                                       flood_sleep_threshold=300,raise_last_call_error=True)
+
     def test_heartbeat_accepts_item_queued_just_before_tick(self):
         repository = Repository(ReceiptDatabase(),4465483202)
         item = {"message_id":905,"index":0,"owner":"00000000-0000-0000-0000-000000000001"}
@@ -418,6 +446,33 @@ class TelegramImportTests(unittest.TestCase):
                 "status":"DONE","error":{"errors":[{"code":"SERVICE_ACCOUNT_ACCESS_DENIED"}]}}):
             with self.assertRaisesRegex(RuntimeError,"SERVICE_ACCOUNT_ACCESS_DENIED"):
                 telegram_controller.wait_operation(object(),"projects/p/zones/z","op")
+
+    def test_stall_alert_requires_a_full_day_without_handoff(self):
+        now = datetime.datetime(2026,11,25,tzinfo=datetime.timezone.utc)
+        with patch("sys.stdout",new_callable=io.StringIO) as stdout:
+            self.assertFalse(telegram_controller.log_stall_if_due(now-datetime.timedelta(hours=23),now=now))
+            self.assertTrue(telegram_controller.log_stall_if_due(now-datetime.timedelta(hours=25),now=now))
+        self.assertEqual(stdout.getvalue().count("telegram_backfill_stalled"),1)
+
+    def test_scheduled_backfill_waits_for_due_media_without_starting_vm(self):
+        calls = []
+        metadata = {"fingerprint":"test","items":[
+            {"key":"telegram-run-enabled","value":"true"}]}
+
+        def request(_session, method, url, **_kwargs):
+            calls.append((method,url))
+            return {"status":"TERMINATED","metadata":metadata}
+
+        env = {"FACE_PROJECT_ID":"teak-banner-dome","FACE_TELEGRAM_ZONE":"us-central1-a",
+               "FACE_TELEGRAM_VM":"face-telegram-import"}
+        with patch.dict(os.environ,env), \
+             patch.object(telegram_controller.google.auth,"default",return_value=(object(),None)), \
+             patch.object(telegram_controller,"AuthorizedSession",return_value=object()), \
+             patch.object(telegram_controller,"request_json",side_effect=request), \
+             patch.object(telegram_controller,"historical_handoff_complete",return_value=False), \
+             patch.object(telegram_controller,"historical_work_health",return_value=(False,None)):
+            self.assertEqual(start("backfill",scheduled=True)["action"],"waiting_for_due_history")
+        self.assertEqual([method for method,_ in calls],["GET"])
 
     def test_scheduled_backfill_pauses_after_handoff(self):
         calls = []

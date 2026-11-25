@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import datetime
 import json
 import os
 import time
@@ -71,6 +72,41 @@ def historical_handoff_complete() -> bool:
         database.close()
 
 
+def historical_work_health() -> tuple[bool, datetime.datetime | None]:
+    """Read whether history is due and when the last item reached the queue."""
+    database = Database(os.environ["FACE_CLOUD_SQL_INSTANCE"],os.environ["FACE_DB_USER"],
+                        os.environ.get("FACE_DB_NAME","face_index"),
+                        os.environ.get("FACE_CLOUD_SQL_IP_TYPE","PUBLIC"))
+    try:
+        connection = database.connect()
+        try:
+            cursor = connection.cursor()
+            try:
+                cursor.execute("""SELECT count(*) FILTER (WHERE
+                    (state IN ('pending','archived') AND next_attempt_at<=now()) OR
+                    (state='leased' AND lease_expires_at<now() AND next_attempt_at<=now())),
+                    COALESCE(max(updated_at) FILTER (WHERE state='queued'),min(created_at))
+                    FROM telegram_media_item""")
+                ready,last_handoff = cursor.fetchone()
+                return ready > 0,last_handoff
+            finally:
+                cursor.close()
+        finally:
+            connection.close()
+    finally:
+        database.close()
+
+
+def log_stall_if_due(last_handoff: datetime.datetime | None, *,
+                     now: datetime.datetime | None = None) -> bool:
+    now = now or datetime.datetime.now(datetime.timezone.utc)
+    if last_handoff is None or now-last_handoff < datetime.timedelta(hours=24):
+        return False
+    print(json.dumps({"event":"telegram_backfill_stalled",
+                      "last_handoff_at":last_handoff.isoformat()},sort_keys=True),flush=True)
+    return True
+
+
 def start(mode: str, pilot_ids: list[int] | None = None, *, scheduled: bool = False) -> dict:
     if mode not in {"inventory","pilot","backfill","weekly","status"}:
         raise ValueError("Unknown Telegram VM mode")
@@ -93,11 +129,16 @@ def start(mode: str, pilot_ids: list[int] | None = None, *, scheduled: bool = Fa
     items = {item["key"]: item["value"] for item in metadata.get("items",[])}
     if items.get("telegram-run-enabled") != "true" and mode != "status":
         return {"state":"gated","action":"skipped"}
-    if scheduled and mode == "backfill" and historical_handoff_complete():
-        schedule = (f"https://cloudscheduler.googleapis.com/v1/projects/{project}/locations/"
-                    f"{os.environ['FACE_REGION']}/jobs/face-telegram-backfill:pause")
-        request_json(session,"POST",schedule,json={})
-        return {"state":"complete","action":"backfill_schedule_paused"}
+    if scheduled and mode == "backfill":
+        if historical_handoff_complete():
+            schedule = (f"https://cloudscheduler.googleapis.com/v1/projects/{project}/locations/"
+                        f"{os.environ['FACE_REGION']}/jobs/face-telegram-backfill:pause")
+            request_json(session,"POST",schedule,json={})
+            return {"state":"complete","action":"backfill_schedule_paused"}
+        ready,last_handoff = historical_work_health()
+        if not ready:
+            return {"state":"deferred","action":"waiting_for_due_history"}
+        log_stall_if_due(last_handoff)
     items["telegram-run-mode"] = mode
     if mode == "pilot":
         items["telegram-pilot-message-ids"] = ",".join(str(value) for value in pilot_ids)
