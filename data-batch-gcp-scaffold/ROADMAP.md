@@ -1,7 +1,7 @@
 # Current status and follow-up work
 
-Reviewed 2026-10-11 against the current implementation and dated release records.
-The schema 024 cutover is historical; the current schema is **027**. See
+Reviewed 2026-11-27 against the current implementation and dated release records.
+The schema 024 cutover is historical; the current schema is **030**. See
 [Operations](OPERATIONS.md) for procedures and [History](docs/history/README.md)
 for release evidence. This list is not an instruction to replay completed work.
 
@@ -15,17 +15,23 @@ for release evidence. This list is not an instruction to replay completed work.
   A duplicate video does not always create new subjects.
 - Reversible subject exclusions and disabled examples (schema 026).
 - Durable import queue, bounded GPU admission, and parallel profile acquisition
-  (schema 027); the performance pilot is complete, while the original import's
-  final outcome requires a current operational check.
+  (schema 027); the performance pilot is complete.
+- Telegram user-channel photo/video importer (schemas 028–030), archived originals,
+  processable copies, durable queue handoff, weekly new-media discovery, and
+  explicit partial recovery for 13 damaged videos. The historical archive and
+  handoff receipts passed a full audit. Downstream processing continues through
+  the shared queue; see the [Telegram plan](docs/telegram-channel-ingestion-plan.md)
+  for status terms and recovery evidence.
 - Subject/source browsing filters, privacy view, and data terminology in the console.
 - Artifact Registry cleanup: seven-day unprotected history, five recent versions,
   and explicit deployed/rollback image pins. This policy is already enabled.
 
 ## Remaining operational work
 
-- Check live import, queue, and retry status against the latest failure export and
-  recorded recovery decisions before launching additional work. Do not assume a
-  dated completion estimate or pending count still applies.
+- Check live import, queue, and retry status when investigating an incident or
+  before launching additional work. Do not assume a dated completion estimate
+  or pending count still applies. The operator requested no continuous Telegram
+  queue monitoring while the scheduled processing is healthy.
 - Complete the remaining IAP/browser acceptance checks identified in the
   [cutover review](docs/history/2026-09-10-platform-cutover-review.md), if they are still open after
   checking current evidence.
