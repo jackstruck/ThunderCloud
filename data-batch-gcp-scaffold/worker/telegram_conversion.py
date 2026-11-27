@@ -138,6 +138,16 @@ def video_outputs(source: Path, work: Path) -> list[Output]:
     info = inspect_video(source)
     duration = info["duration"]
     video_stream = next(stream for stream in info["streams"] if stream.get("codec_type") == "video")
+    # Some damaged MP4s have an audio track that continues after the last video
+    # frame. The processed video should cover the available video, while the
+    # immutable original still retains the trailing audio.
+    try:
+        stream_duration = float(video_stream.get("duration"))
+    except (TypeError, ValueError):
+        stream_duration = duration
+    if not math.isfinite(stream_duration) or stream_duration <= 0:
+        stream_duration = duration
+    processing_duration = min(duration,stream_duration)
     # FFprobe sometimes omits invalid VUI colour fields instead of calling them
     # reserved. FFmpeg's decoder error also identifies this repairable case.
     codec_filter = {"h264": "h264_metadata", "hevc": "hevc_metadata"}.get(
@@ -184,10 +194,10 @@ def video_outputs(source: Path, work: Path) -> list[Output]:
                     pass
         except NeedsReview:
             pass
-    intervals = [(float(start), min(float(start + SEGMENT_SECONDS), duration))
-                 for start in range(0, math.ceil(duration), SEGMENT_SECONDS)]
+    intervals = [(float(start), min(float(start + SEGMENT_SECONDS), processing_duration))
+                 for start in range(0, math.ceil(processing_duration), SEGMENT_SECONDS)]
     if len(intervals) > 1 and intervals[-1][1] - intervals[-1][0] < 1:
-        intervals[-2] = (intervals[-2][0], duration)
+        intervals[-2] = (intervals[-2][0], processing_duration)
         intervals.pop()
     results = []
 
@@ -211,7 +221,7 @@ def video_outputs(source: Path, work: Path) -> list[Output]:
     for index, (start, end) in enumerate(intervals):
         convert(start, end, str(index))
     results.sort()
-    if not results or abs(results[0][0]) > .001 or abs(results[-1][1] - duration) > .001:
+    if not results or abs(results[0][0]) > .001 or abs(results[-1][1] - processing_duration) > .001:
         raise NeedsReview("Video segment coverage is incomplete")
     for left, right in zip(results, results[1:]):
         if abs(left[1] - right[0]) > .001:

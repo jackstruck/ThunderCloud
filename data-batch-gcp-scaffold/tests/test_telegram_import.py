@@ -317,6 +317,26 @@ class TelegramImportTests(unittest.TestCase):
             self.assertEqual(encode.call_args.args[0],root / "remux.mp4")
             self.assertEqual(verify_video(outputs[0].path),1.0)
 
+    def test_fallback_conversion_uses_video_span_when_audio_outlasts_it(self):
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            source = root / "trailing.mp4"
+            subprocess.run(["ffmpeg","-v","error","-f","lavfi","-i",
+                            "testsrc=size=64x64:rate=4:duration=1","-f","lavfi","-i",
+                            "sine=frequency=440:duration=2","-c:v","libx264","-pix_fmt",
+                            "yuv420p","-c:a","aac",str(source)],check=True,capture_output=True)
+            from worker.telegram_conversion import NeedsReview
+            from worker import telegram_conversion
+            def verify(path, **kwargs):
+                if path in (source,root / "remux.mp4"):
+                    raise NeedsReview("Decoder could not validate input")
+                return verify_video(path,**kwargs)
+            with patch.object(telegram_conversion,"verify_video",side_effect=verify):
+                outputs = video_outputs(source,root)
+            self.assertEqual(len(outputs),1)
+            self.assertEqual(outputs[0].end_ms,1000)
+            self.assertLess(verify_video(outputs[0].path),2)
+
     def test_receipt_checkpoint_queries_bind_all_values(self):
         repository = Repository(ReceiptDatabase(),4465483202)
         item = {"message_id":10,"index":0,"owner":"00000000-0000-0000-0000-000000000001",
