@@ -337,6 +337,48 @@ class TelegramImportTests(unittest.TestCase):
             self.assertEqual(outputs[0].end_ms,1000)
             self.assertLess(verify_video(outputs[0].path),2)
 
+    def test_unreadable_duration_recovers_all_frames_without_damaged_audio(self):
+        from worker import telegram_conversion
+        from worker.telegram_conversion import NeedsReview, inspect_video
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "source.mp4"
+            subprocess.run(["ffmpeg","-v","error","-f","lavfi","-i",
+                            "testsrc=size=64x64:rate=4:duration=1","-f","lavfi","-i",
+                            "sine=frequency=440:duration=1","-c:v","libx264","-pix_fmt",
+                            "yuv420p","-c:a","aac",str(source)],check=True,capture_output=True)
+            def unreadable_original(path):
+                if path == source:
+                    raise NeedsReview("Video duration is unknown")
+                return inspect_video(path)
+            with patch.object(telegram_conversion,"inspect_video",side_effect=unreadable_original):
+                outputs = video_outputs(source,root)
+            self.assertEqual(len(outputs),1)
+            self.assertNotEqual(outputs[0].path,source)
+            self.assertEqual(telegram_conversion.decoded_video_stats(source)[0],
+                             telegram_conversion.decoded_video_stats(outputs[0].path)[0])
+            self.assertFalse(any(stream.get("codec_type") == "audio" for stream in
+                                 inspect_video(outputs[0].path)["streams"]))
+
+    def test_unreadable_duration_rejects_missing_recovered_frames(self):
+        from worker import telegram_conversion
+        from worker.telegram_conversion import NeedsReview, inspect_video
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "source.mp4"
+            subprocess.run(["ffmpeg","-v","error","-f","lavfi","-i",
+                            "testsrc=size=64x64:rate=4","-t","1","-c:v","libx264",
+                            "-pix_fmt","yuv420p",str(source)],check=True,capture_output=True)
+            def unreadable_original(path):
+                if path == source:
+                    raise NeedsReview("Video duration is unknown")
+                return inspect_video(path)
+            with patch.object(telegram_conversion,"inspect_video",side_effect=unreadable_original), \
+                 patch.object(telegram_conversion,"decoded_video_stats",
+                              side_effect=[(4,1.0),(3,1.0)]):
+                with self.assertRaisesRegex(NeedsReview,"every original frame"):
+                    video_outputs(source,root)
+
     def test_receipt_checkpoint_queries_bind_all_values(self):
         repository = Repository(ReceiptDatabase(),4465483202)
         item = {"message_id":10,"index":0,"owner":"00000000-0000-0000-0000-000000000001",

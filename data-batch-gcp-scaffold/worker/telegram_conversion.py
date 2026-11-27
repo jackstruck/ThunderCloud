@@ -10,7 +10,7 @@ from pathlib import Path
 
 from PIL import Image, ImageOps
 
-VERSION = 1
+VERSION = 2
 MAX_IMAGE_BYTES = 26_214_400
 TARGET_IMAGE_BYTES = 24 * 1024 * 1024
 MAX_IMAGE_PIXELS = 50_000_000
@@ -75,6 +75,57 @@ def verify_video(path: Path, *, max_bytes: int = MAX_VIDEO_BYTES) -> float:
     return duration
 
 
+def decoded_video_stats(path: Path) -> tuple[int, float]:
+    """Decode the complete video stream even when container duration is unreadable."""
+    try:
+        result = subprocess.run(
+            ["ffmpeg", "-nostdin", "-v", "error", "-xerror", "-i", str(path),
+             "-map", "0:v:0", "-progress", "pipe:1", "-f", "null", "-"],
+            capture_output=True, text=True, timeout=7200,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise NeedsReview("Video decode exceeded the review time limit") from exc
+    if result.returncode:
+        raise NeedsReview("Video stream could not be fully decoded")
+    frames = 0
+    seconds = 0.0
+    for line in result.stdout.splitlines():
+        if line.startswith("frame="):
+            try:
+                frames = int(line.split("=", 1)[1].strip())
+            except ValueError:
+                pass
+        elif line.startswith("out_time="):
+            try:
+                hours, minutes, remaining = line.split("=", 1)[1].split(":")
+                seconds = int(hours) * 3600 + int(minutes) * 60 + float(remaining)
+            except ValueError:
+                pass
+    if frames <= 0 or not math.isfinite(seconds) or seconds <= 0:
+        raise NeedsReview("Decoded video has no measurable frame coverage")
+    return frames, seconds
+
+
+def recover_unreadable_video(source: Path, work: Path) -> list[Output]:
+    """Encode every decodable frame; retain the original's damaged audio only there."""
+    original_frames, original_seconds = decoded_video_stats(source)
+    target = work / "recovered.mp4"
+    try:
+        run("ffmpeg", "-nostdin", "-v", "error", "-xerror", "-fflags", "+genpts",
+            "-y", "-i", str(source), "-map", "0:v:0", "-an", "-c:v", "libx264",
+            "-threads", "2", "-preset", "veryfast", "-crf", "20", "-pix_fmt",
+            "yuv420p", "-movflags", "+faststart", str(target))
+    except subprocess.TimeoutExpired as exc:
+        raise NeedsReview("Video recovery exceeded the review time limit") from exc
+    recovered = inspect_video(target)
+    recovered_frames, recovered_seconds = decoded_video_stats(target)
+    if (recovered_frames != original_frames or
+            abs(recovered_seconds - original_seconds) > 2 or
+            abs(recovered["duration"] - original_seconds) > 2):
+        raise NeedsReview("Recovered video does not cover every original frame")
+    return video_outputs(target, work)
+
+
 def image_outputs(source: Path, work: Path) -> list[Output]:
     try:
         with Image.open(source) as opened:
@@ -135,7 +186,13 @@ def encode_range(source: Path, work: Path, start: float, end: float, tag: str) -
 
 
 def video_outputs(source: Path, work: Path) -> list[Output]:
-    info = inspect_video(source)
+    try:
+        info = inspect_video(source)
+    except NeedsReview as error:
+        if str(error) not in {"Video metadata could not be read",
+                              "Video duration is unknown", "Video duration is invalid"}:
+            raise
+        return recover_unreadable_video(source, work)
     duration = info["duration"]
     video_stream = next(stream for stream in info["streams"] if stream.get("codec_type") == "video")
     # Some damaged MP4s have an audio track that continues after the last video

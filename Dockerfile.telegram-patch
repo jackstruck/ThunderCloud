@@ -1,0 +1,8 @@
+# Reuse the already deployed Telegram runtime and replace only application code.
+ARG TELEGRAM_IMAGE=us-central1-docker.pkg.dev/teak-banner-dome/face-batch-worker/telegram-import@sha256:db8ba075a8c625046a7904e90f19cea75cba6039204aa44ba683877dffbbfe80
+FROM ${TELEGRAM_IMAGE}
+
+USER root
+COPY data-batch-gcp-scaffold/worker /app/worker
+COPY data-batch-gcp-scaffold/worker /opt/venv/lib/python3.12/site-packages/worker
+USER console

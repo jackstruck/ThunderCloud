@@ -1,0 +1,11 @@
+*
+!data-batch-gcp-scaffold/
+!data-batch-gcp-scaffold/worker/
+!data-batch-gcp-scaffold/worker/**
+**/.env
+**/.env.*
+**/.secrets
+**/.secrets/**
+**/__pycache__
+**/__pycache__/**
+**/*.pyc
