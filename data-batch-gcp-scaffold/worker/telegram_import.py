@@ -334,6 +334,17 @@ class Repository:
                 JOIN import_queue q ON q.queue_id=o.queue_id
                 WHERE o.channel_id=%s GROUP BY q.state""", (self.channel_id,))
             queue_states = dict(cursor.fetchall())
+            cursor.execute("""SELECT op.kind,op.state,count(*) FROM telegram_media_output o
+                JOIN import_queue q ON q.queue_id=o.queue_id
+                JOIN run_operation op ON op.run_id=q.run_id
+                WHERE o.channel_id=%s GROUP BY op.kind,op.state""", (self.channel_id,))
+            operation_states = {}
+            for kind, operation_state, count in cursor.fetchall():
+                operation_states.setdefault(kind, {})[operation_state] = count
+            cursor.execute("""SELECT count(*) FROM telegram_media_item
+                WHERE channel_id=%s AND last_error_code='partial_video_salvage'""",
+                (self.channel_id,))
+            partial_video_items = cursor.fetchone()[0]
             cursor.execute("""SELECT COALESCE(r.state,q.state,'not_queued'),count(*)
                 FROM telegram_media_output o
                 LEFT JOIN import_queue q ON q.queue_id=o.queue_id
@@ -348,6 +359,13 @@ class Repository:
                 "prepared_items":prepared_items,"converted_items":converted_items,
                 "repeated_originals":int(repeated_originals),"outputs": outputs,
                 "queued_outputs": queued,"queue_states":queue_states,
+                "output_handoff":{"waiting_for_processor":
+                    queue_states.get("pending",0)+queue_states.get("leased",0),
+                    "submitted_to_processor":queue_states.get("submitted",0),
+                    "handoff_failed":queue_states.get("failed",0),
+                    "not_handed_off":outputs-queued},
+                "processing_operations":operation_states,
+                "partial_video_items":partial_video_items,
                 "run_states":run_states,
                 "last_scan_succeeded_at": state[0].isoformat() if state and state[0] else None,
                 "backfill_complete": state[1] if state else False,
