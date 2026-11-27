@@ -33,10 +33,16 @@ class NeedsReview(RuntimeError):
     pass
 
 
+class InvalidColorSpace(NeedsReview):
+    pass
+
+
 def run(*args: str, timeout: int = 7200) -> None:
     result = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
     if result.returncode:
         # FFmpeg may echo input paths and metadata containing private captions.
+        if "Invalid color space" in result.stderr:
+            raise InvalidColorSpace("Video has invalid color metadata")
         raise NeedsReview(f"Media validation/conversion failed ({Path(args[0]).name}, exit {result.returncode})")
 
 
@@ -132,23 +138,24 @@ def video_outputs(source: Path, work: Path) -> list[Output]:
     info = inspect_video(source)
     duration = info["duration"]
     video_stream = next(stream for stream in info["streams"] if stream.get("codec_type") == "video")
-    # Reserved VUI colour values make FFmpeg 7 reject otherwise decodable H.264/HEVC.
-    # Clear only that invalid metadata; the remux leaves encoded frames untouched.
-    metadata_filter = {"h264": "h264_metadata", "hevc": "hevc_metadata"}.get(
+    # FFprobe sometimes omits invalid VUI colour fields instead of calling them
+    # reserved. FFmpeg's decoder error also identifies this repairable case.
+    codec_filter = {"h264": "h264_metadata", "hevc": "hevc_metadata"}.get(
         video_stream.get("codec_name"))
-    if metadata_filter and any(video_stream.get(field) == "reserved" for field in
-                               ("color_space", "color_transfer", "color_primaries")):
-        metadata_filter += ("=colour_primaries=2:transfer_characteristics=2:"
-                            "matrix_coefficients=2")
-    else:
-        metadata_filter = None
+    color_filter = (codec_filter + "=colour_primaries=2:transfer_characteristics=2:"
+                    "matrix_coefficients=2") if codec_filter else None
+    metadata_filter = color_filter if any(video_stream.get(field) == "reserved" for field in
+                                          ("color_space", "color_transfer", "color_primaries")) else None
     if (source.suffix.lower() == ".mp4" and source.stat().st_size <= MAX_VIDEO_BYTES
             and duration <= MAX_VIDEO_SECONDS and metadata_filter is None):
         try:
             verify_video(source)
             return [Output(source, "video/mp4", 0)]
+        except InvalidColorSpace:
+            metadata_filter = color_filter
         except NeedsReview:
             pass  # A broken or incompatible MP4 can be re-encoded.
+    conversion_source = source
     if duration <= MAX_VIDEO_SECONDS:
         remux = work / "remux.mp4"
         try:
@@ -157,12 +164,26 @@ def video_outputs(source: Path, work: Path) -> list[Output]:
             if metadata_filter:
                 args.extend(["-bsf:v", metadata_filter])
             run(*args, "-movflags", "+faststart", str(remux))
+            if metadata_filter:
+                conversion_source = remux
             if remux.stat().st_size <= MAX_VIDEO_BYTES:
                 verify_video(remux)
                 return [Output(remux, "video/mp4", 0)]
+        except InvalidColorSpace:
+            if color_filter and metadata_filter is None:
+                normalized = work / "normalized.mp4"
+                try:
+                    run("ffmpeg", "-nostdin", "-v", "error", "-y", "-i", str(source),
+                        "-map", "0:v:0", "-map", "0:a:0?", "-c", "copy",
+                        "-bsf:v", color_filter, "-movflags", "+faststart", str(normalized))
+                    conversion_source = normalized
+                    if normalized.stat().st_size <= MAX_VIDEO_BYTES:
+                        verify_video(normalized)
+                        return [Output(normalized, "video/mp4", 0)]
+                except NeedsReview:
+                    pass
         except NeedsReview:
             pass
-        remux.unlink(missing_ok=True)
     intervals = [(float(start), min(float(start + SEGMENT_SECONDS), duration))
                  for start in range(0, math.ceil(duration), SEGMENT_SECONDS)]
     if len(intervals) > 1 and intervals[-1][1] - intervals[-1][0] < 1:
@@ -173,7 +194,7 @@ def video_outputs(source: Path, work: Path) -> list[Output]:
     def convert(start: float, end: float, tag: str) -> None:
         if end - start < .05:
             raise NeedsReview("Video segment is too short to encode")
-        target = encode_range(source, work, start, end, tag)
+        target = encode_range(conversion_source, work, start, end, tag)
         if target.stat().st_size > TARGET_VIDEO_BYTES:
             target.unlink(missing_ok=True)
             if end - start < 30:

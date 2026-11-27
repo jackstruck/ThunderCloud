@@ -16,7 +16,8 @@ from unittest.mock import Mock, patch
 from PIL import Image
 from telethon.errors import FloodPremiumWaitError, FloodWaitError
 
-from worker.telegram_conversion import Output, image_outputs, video_outputs
+from worker.telegram_conversion import (InvalidColorSpace, Output, image_outputs,
+                                        verify_video, video_outputs)
 from worker.telegram_import import (Archive, Repository, batch_id, checkpoint_flood_wait,
                                     classify, create_telegram_client, output_key, process_item, scan)
 from worker import telegram_controller
@@ -277,6 +278,44 @@ class TelegramImportTests(unittest.TestCase):
                                        "-of","json",str(outputs[0].path)],check=True,
                                       capture_output=True,text=True)
             self.assertNotIn("reserved",metadata.stdout)
+
+    def test_decoder_color_error_repairs_unreported_metadata(self):
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            source = root / "source.mp4"
+            subprocess.run(["ffmpeg","-v","error","-f","lavfi","-i",
+                            "testsrc=size=64x64:rate=4","-t","1","-c:v","libx264",
+                            "-pix_fmt","yuv420p",str(source)],check=True,capture_output=True)
+            def verify(path, **kwargs):
+                if path == source:
+                    raise InvalidColorSpace("Video has invalid color metadata")
+                return verify_video(path,**kwargs)
+            with patch("worker.telegram_conversion.verify_video",side_effect=verify):
+                outputs = video_outputs(source,root)
+            self.assertEqual(len(outputs),1)
+            self.assertNotEqual(outputs[0].path,source)
+            self.assertEqual(verify_video(outputs[0].path),1.0)
+
+    def test_large_reserved_video_encodes_from_repaired_remux(self):
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            clean = root / "clean.mp4"
+            source = root / "reserved.mp4"
+            subprocess.run(["ffmpeg","-v","error","-f","lavfi","-i",
+                            "testsrc=size=64x64:rate=4","-t","1","-c:v","libx264",
+                            "-pix_fmt","yuv420p",str(clean)],check=True,capture_output=True)
+            subprocess.run(["ffmpeg","-v","error","-i",str(clean),"-c","copy",
+                            "-bsf:v","h264_metadata=colour_primaries=3:"
+                            "transfer_characteristics=3:matrix_coefficients=3",str(source)],
+                           check=True,capture_output=True)
+            from worker import telegram_conversion
+            with patch.object(telegram_conversion,"MAX_VIDEO_BYTES",1), \
+                 patch.object(telegram_conversion,"encode_range",
+                              wraps=telegram_conversion.encode_range) as encode:
+                outputs = video_outputs(source,root)
+            self.assertEqual(len(outputs),1)
+            self.assertEqual(encode.call_args.args[0],root / "remux.mp4")
+            self.assertEqual(verify_video(outputs[0].path),1.0)
 
     def test_receipt_checkpoint_queries_bind_all_values(self):
         repository = Repository(ReceiptDatabase(),4465483202)
