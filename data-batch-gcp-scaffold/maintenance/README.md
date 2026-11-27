@@ -70,11 +70,15 @@ execution will be added with the production migration command.
 ## One ordered migration process
 
 `maintenance.migrations` discovers base schema version 000 and contiguous numbered
-SQL files. It takes a PostgreSQL advisory lock scoped to the target database,
-rejects changed applied checksums or schema drift, then commits each migration and
-its ledger row atomically. A failure rolls back only the uncommitted step and
-stops. Restart checks the entire committed prefix before continuing. There are no
-nontransactional migration steps in the current sequence.
+SQL files. It takes a PostgreSQL advisory lock scoped to the target database and
+rejects changed applied checksums or schema drift. Ordinary migrations commit the
+SQL and ledger row atomically. A file beginning with `-- concurrent-index: NAME`
+builds that index outside a transaction so writes can continue; the runner verifies
+that it is valid before recording the ledger row. If such a build fails, inspect
+`pg_stat_progress_create_index` and `pg_index` before retrying. PostgreSQL can leave
+an invalid index after a failed concurrent build; drop that exact invalid index
+concurrently, then rerun the migration. Do not drop a valid index or edit the ledger
+to bypass the fingerprint check.
 
 An untracked existing schema requires an explicit `--adopt-through` and a
 `--schema-reference` produced by running the same SQL sequence against an empty

@@ -1,6 +1,7 @@
 from google.api_core.exceptions import NotFound
 
-from worker.maintenance import CleanupObject, expire_runs_with_retry, maintain
+from worker.maintenance import (EXPIRATION_BATCH_SIZE, CleanupObject,
+                                expire_runs_with_retry, maintain)
 
 
 class Repository:
@@ -60,6 +61,25 @@ def test_maintenance_expires_and_deletes_exact_generation():
     }
     assert storage.calls == [("submissions-temporary/run/a.jpg", 7)]
     assert repository.finished[0][1] is None
+
+
+def test_maintenance_resumes_bounded_expiration_batches_and_yields_at_deadline():
+    class Backlog(Repository):
+        def __init__(self):
+            super().__init__()
+            self.calls = 0
+
+        def expire_runs(self):
+            self.calls += 1
+            return EXPIRATION_BATCH_SIZE
+
+    repository = Backlog()
+    storage = Storage()
+    ticks = iter((0, 1))
+    result = maintain(repository, storage, deadline=2, clock=lambda: next(ticks, 2))
+    assert result["expired"] == 2 * EXPIRATION_BATCH_SIZE
+    assert repository.calls == 2
+    assert storage.calls == []
 
 
 def test_expiration_retries_deadlock_on_fresh_transaction():

@@ -7,6 +7,9 @@ from dataclasses import dataclass
 
 from google.api_core.exceptions import GoogleAPIError, NotFound
 
+EXPIRATION_BATCH_SIZE = 100
+MAINTENANCE_SECONDS = 600
+
 
 @dataclass(frozen=True)
 class CleanupObject:
@@ -27,6 +30,7 @@ class MaintenanceRepository:
         connection = self.database.connect()
         cursor = connection.cursor()
         try:
+            cursor.execute("SET LOCAL statement_timeout = '120s'")
             # Several maintenance jobs can be invoked at once. Only one may
             # sweep media_run; other jobs can still drain cleanup leases.
             cursor.execute("SELECT pg_try_advisory_xact_lock(8675311)")
@@ -34,12 +38,18 @@ class MaintenanceRepository:
                 connection.commit()
                 return 0
             cursor.execute(
-                """UPDATE media_run SET state = 'expired', cancel_requested = true,
+                """WITH due AS (
+                       SELECT run_id FROM media_run
+                       WHERE expires_at <= now() AND state <> 'expired'
+                       ORDER BY expires_at,run_id
+                       FOR UPDATE SKIP LOCKED LIMIT %s
+                   ) UPDATE media_run run SET state = 'expired', cancel_requested = true,
                           outcome = NULL, retryable = false,
                           updated_at = now(), completed_at = COALESCE(completed_at, now()),
                           row_version = row_version + 1
-                   WHERE expires_at <= now() AND state <> 'expired'
-                   RETURNING run_id"""
+                   FROM due WHERE run.run_id=due.run_id
+                   RETURNING run.run_id""",
+                (EXPIRATION_BATCH_SIZE,),
             )
             expired_ids = [str(row[0]) for row in cursor.fetchall()]
             if not expired_ids:
@@ -254,16 +264,24 @@ def expire_runs_with_retry(repository, *, sleep=time.sleep) -> int:
     raise AssertionError("unreachable")
 
 
-def maintain(repository, storage) -> dict[str, int]:
-    expired = expire_runs_with_retry(repository)
+def maintain(repository, storage, *, deadline=None, clock=time.monotonic) -> dict[str, int]:
+    deadline = clock() + MAINTENANCE_SECONDS if deadline is None else deadline
+    expired = 0
+    while clock() < deadline:
+        count = expire_runs_with_retry(repository)
+        expired += count
+        if count < EXPIRATION_BATCH_SIZE:
+            break
     for run_id, object_name in repository.unresolved_uploads():
+        if clock() >= deadline:
+            break
         try:
             generation = storage.temporary_generation(object_name)
         except NotFound:
             continue
         repository.record_orphan(run_id, object_name, generation)
     deleted = failed = 0
-    while item := repository.claim_cleanup():
+    while clock() < deadline and (item := repository.claim_cleanup()):
         try:
             if item.object_name.startswith("training-media/"):
                 storage.delete_retained(
@@ -282,7 +300,7 @@ def maintain(repository, storage) -> dict[str, int]:
             repository.finish_cleanup(item)
             deleted += 1
     gallery_deleted = 0
-    while item := repository.claim_gallery_cleanup():
+    while clock() < deadline and (item := repository.claim_gallery_cleanup()):
         try:
             storage.delete_gallery_face(item.object_name, item.generation)
         except NotFound:

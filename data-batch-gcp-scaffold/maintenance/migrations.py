@@ -16,6 +16,9 @@ class MigrationError(RuntimeError):
     pass
 
 
+CONCURRENT_INDEX_MARKER = "-- concurrent-index: "
+
+
 @dataclass(frozen=True)
 class Migration:
     version: int
@@ -237,7 +240,25 @@ def apply_migrations(
             )
         connection.commit()
         for m in migrations[len(rows) :]:
-            cursor.execute(m.sql)
+            if m.sql.startswith(CONCURRENT_INDEX_MARKER):
+                index_name = m.sql.splitlines()[0][len(CONCURRENT_INDEX_MARKER):].strip()
+                if not re.fullmatch(r"[a-z][a-z0-9_]*", index_name):
+                    raise MigrationError("Concurrent index migration requires a simple index name")
+                # PostgreSQL requires CREATE INDEX CONCURRENTLY outside a
+                # transaction. The session advisory lock still excludes other
+                # migration runners while writes continue on the indexed table.
+                connection.autocommit = True
+                try:
+                    cursor.execute(m.sql)
+                finally:
+                    connection.autocommit = False
+                cursor.execute("""SELECT i.indisvalid AND i.indisready FROM pg_index i
+                    WHERE i.indexrelid=to_regclass(%s)""", (index_name,))
+                row = cursor.fetchone()
+                if not row or not row[0]:
+                    raise MigrationError("Concurrent index build did not produce a valid index")
+            else:
+                cursor.execute(m.sql)
             fp = schema_fingerprint(cursor)
             if reference is not None:
                 reference_check(reference, migrations, m.version)

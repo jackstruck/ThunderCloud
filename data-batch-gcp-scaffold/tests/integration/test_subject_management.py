@@ -1680,6 +1680,21 @@ def test_expiry_of_no_face_upload_and_url_preserves_required_attribution(db):
     assert sql(db, "SELECT count(*) FROM run_cleanup_object")[0][0] == 2
 
 
+def test_expiry_sweep_resumes_after_a_bounded_batch(db):
+    from worker.maintenance import EXPIRATION_BATCH_SIZE, MaintenanceRepository
+
+    for _ in range(EXPIRATION_BATCH_SIZE + 1):
+        rid = str(uuid.uuid4())
+        sql(db, """INSERT INTO media_run(run_id,submitter_principal,idempotency_key,
+            request_fingerprint,handling_policy,source_kind,state,outcome,expires_at)
+            VALUES (%s,'expiry-batch',%s,%s,'search_then_discard','upload','succeeded','no_faces',
+                    now()-interval '1 second')""", (rid,rid,"a" * 64))
+    repository = MaintenanceRepository(db)
+    assert repository.expire_runs() == EXPIRATION_BATCH_SIZE
+    assert repository.expire_runs() == 1
+    assert repository.expire_runs() == 0
+
+
 @pytest.mark.parametrize("policy", ["enroll_only", "retain_and_enroll"])
 def test_merge_preserves_every_source_gallery_and_run_enrollment(db, policy):
     existing, *_ = enroll(db, 5)

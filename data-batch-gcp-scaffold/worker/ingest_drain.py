@@ -158,7 +158,8 @@ def main() -> None:
     owner = None
     try:
         if os.getenv("FACE_INGEST_MODE", "drain") == "maintenance":
-            retry_database_capacity(lambda: maintain(MaintenanceRepository(database), storage))
+            retry_database_capacity(lambda: maintain(MaintenanceRepository(database), storage,
+                                                     deadline=deadline))
             return
         owner = retry_database_capacity(queue.acquire_dispatch)
         if owner is None:

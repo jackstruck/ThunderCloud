@@ -73,6 +73,25 @@ The worker uses the developer IAM database user after bootstrap; it does not use
 
 ## Deploy the current systems
 
+### Expiration maintenance incident (2026-11-27)
+
+The maintenance mode of `face-ingest-drain` timed out repeatedly while expiring
+old interactive runs. `submission_face_group` deletion cascades to
+`run_candidate`; that foreign key lacked an index beginning with `group_id`,
+so each cascade could scan millions of candidates. Migration 030 adds
+`run_candidate_group_id_idx` with `CREATE INDEX CONCURRENTLY`. Confirm both
+`pg_index.indisvalid` and `indisready` before rolling out the corresponding
+console image. The maintenance worker now expires at most 100 runs per database
+transaction and stops its sweep after a bounded runtime. Its next invocation
+continues the backlog. The same console image serves `face-console` and
+`face-ingest-drain`.
+
+If a Cloud Run execution times out, inspect `pg_stat_activity` for a still active
+database backend from that execution. A client process timeout does not itself
+cancel a PostgreSQL statement. Cancel only a verified orphaned backend; leave
+active application transactions alone. Check the remaining backlog with
+`SELECT count(*) FROM media_run WHERE expires_at <= now() AND state <> 'expired'`.
+
 Use the existing Terraform state and `terraform.tfvars`; never copy the example over
 a configured deployment. Run these commands from the repository root. Choose a new
 `RELEASE` tag for each release, then authenticate Docker to the registry:
