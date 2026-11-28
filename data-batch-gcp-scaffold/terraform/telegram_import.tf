@@ -21,6 +21,12 @@ variable "telegram_zone" {
   default = "us-central1-a"
 }
 
+variable "telegram_channel_ids" {
+  description = "Telegram channel IDs, including canonical -100 peer IDs, scanned by each VM pass."
+  type        = list(string)
+  default     = []
+}
+
 locals {
   telegram_runtime_enabled = var.enable_telegram_runtime && var.telegram_import_image != null
   telegram_secret_ids = toset([
@@ -325,6 +331,10 @@ resource "google_cloud_run_v2_job" "telegram_controller" {
         env {
           name  = "FACE_TELEGRAM_VM"
           value = google_compute_instance.telegram[0].name
+        }
+        env {
+          name  = "FACE_TELEGRAM_CHANNEL_IDS"
+          value = join(",", var.telegram_channel_ids)
         }
       }
     }

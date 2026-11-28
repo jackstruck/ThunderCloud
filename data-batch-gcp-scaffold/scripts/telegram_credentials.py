@@ -40,12 +40,24 @@ def add_secret(client, project: str, key: str, value: str) -> str:
 
 
 def validate_inputs(channel_id: str, api_id: str, api_hash: str) -> None:
-    if not channel_id.isdecimal() or int(channel_id) <= 0:
-        raise ValueError("Channel ID must be a positive decimal number")
+    parse_channel_ids(channel_id)
     if not api_id.isdecimal() or int(api_id) <= 0:
         raise ValueError("API ID must be a positive decimal number")
     if not re.fullmatch(r"[a-fA-F0-9]{32}", api_hash):
         raise ValueError("API hash must be 32 hexadecimal characters")
+
+
+def parse_channel_ids(value: str) -> list[int]:
+    ids = []
+    for raw in value.split(","):
+        normalized = raw.strip().removeprefix("-100")
+        if not normalized.isdecimal() or int(normalized) <= 0:
+            raise ValueError("Channel IDs must be positive or -100 peer IDs")
+        ident = int(normalized)
+        if ident in ids:
+            raise ValueError("Channel IDs must be distinct")
+        ids.append(ident)
+    return ids
 
 
 def provision(project: str, source: Path) -> None:
@@ -65,14 +77,15 @@ async def resolve_channel(telegram, channel_id: int):
     raise ValueError("The signed-in account cannot resolve the configured channel")
 
 
-async def store_verified_session(telegram, secrets, project: str, channel_id: int) -> None:
-    channel = await resolve_channel(telegram, channel_id)
-    await telegram.get_messages(channel, limit=1)
+async def store_verified_session(telegram, secrets, project: str, channel_ids: list[int]) -> None:
+    for channel_id in channel_ids:
+        channel = await resolve_channel(telegram, channel_id)
+        await telegram.get_messages(channel, limit=1)
     session = telegram.session.save()
     if not session:
         raise RuntimeError("Telegram did not return a reusable session")
     version = add_secret(secrets, project, "session", session)
-    print(f"Verified channel {channel_id}; stored session version {version}")
+    print(f"Verified channels {','.join(map(str,channel_ids))}; stored session version {version}")
 
 
 async def login(project: str) -> None:
@@ -82,7 +95,7 @@ async def login(project: str) -> None:
     from telethon.sessions import StringSession
 
     secrets = secretmanager.SecretManagerServiceClient()
-    channel_id = int(read_secret(secrets, project, "channel-id"))
+    channel_ids = parse_channel_ids(read_secret(secrets, project, "channel-id"))
     api_id = int(read_secret(secrets, project, "api-id"))
     api_hash = read_secret(secrets, project, "api-hash")
     telegram = TelegramClient(StringSession(), api_id, api_hash, receive_updates=False)
@@ -120,7 +133,7 @@ async def login(project: str) -> None:
                 print("That code was rejected; enter the current code from the selected delivery method.")
             except PhoneCodeExpiredError as error:
                 raise RuntimeError("The sign-in code expired; rerun login to request a new code") from error
-        await store_verified_session(telegram, secrets, project, channel_id)
+        await store_verified_session(telegram, secrets, project, channel_ids)
     finally:
         await telegram.disconnect()
 
@@ -133,7 +146,7 @@ async def qr_login(project: str) -> None:
     from telethon.sessions import StringSession
 
     secrets = secretmanager.SecretManagerServiceClient()
-    channel_id = int(read_secret(secrets, project, "channel-id"))
+    channel_ids = parse_channel_ids(read_secret(secrets, project, "channel-id"))
     api_id = int(read_secret(secrets, project, "api-id"))
     api_hash = read_secret(secrets, project, "api-hash")
     telegram = TelegramClient(StringSession(), api_id, api_hash, receive_updates=True)
@@ -170,7 +183,7 @@ async def qr_login(project: str) -> None:
                 path.unlink(missing_ok=True)
         else:
             raise TimeoutError("QR login expired eight times; rerun when ready to scan")
-        await store_verified_session(telegram, secrets, project, channel_id)
+        await store_verified_session(telegram, secrets, project, channel_ids)
     finally:
         await telegram.disconnect()
 
@@ -180,7 +193,7 @@ async def verify(project: str) -> None:
     from telethon.sessions import StringSession
 
     secrets = secretmanager.SecretManagerServiceClient()
-    channel_id = int(read_secret(secrets, project, "channel-id"))
+    channel_ids = parse_channel_ids(read_secret(secrets, project, "channel-id"))
     api_id = int(read_secret(secrets, project, "api-id"))
     api_hash = read_secret(secrets, project, "api-hash")
     session = read_secret(secrets, project, "session")
@@ -189,9 +202,10 @@ async def verify(project: str) -> None:
         await telegram.connect()
         if not await telegram.is_user_authorized():
             raise RuntimeError("Stored Telegram user session is no longer authorized")
-        channel = await resolve_channel(telegram, channel_id)
-        latest = await telegram.get_messages(channel, limit=1)
-        print(f"Verified channel {channel_id}; latest visible message ID: {latest[0].id if latest else 0}")
+        for channel_id in channel_ids:
+            channel = await resolve_channel(telegram, channel_id)
+            latest = await telegram.get_messages(channel, limit=1)
+            print(f"Verified channel {channel_id}; latest visible message ID: {latest[0].id if latest else 0}")
     finally:
         await telegram.disconnect()
 

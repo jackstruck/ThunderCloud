@@ -51,6 +51,23 @@ def secret(project: str, name: str) -> str:
     return response.payload.data.decode().strip()
 
 
+def channel_ids(project: str) -> list[int]:
+    """Accept canonical -100 peer IDs while retaining positive IDs in receipts."""
+    configured = os.getenv("FACE_TELEGRAM_CHANNEL_IDS") or secret(project,"channel-id")
+    ids = []
+    for value in configured.split(","):
+        value = value.strip()
+        if value.startswith("-100"):
+            value = value[4:]
+        if not value.isdecimal() or int(value) <= 0:
+            raise ValueError("Telegram channel IDs must be positive or -100 peer IDs")
+        ident = int(value)
+        if ident in ids:
+            raise ValueError("Telegram channel IDs must be distinct")
+        ids.append(ident)
+    return ids
+
+
 def batch_id(channel_id: int) -> str:
     return str(uuid.uuid5(uuid.NAMESPACE_URL, f"telegram:{channel_id}"))
 
@@ -677,18 +694,20 @@ def create_telegram_client(session: str, api_id: int, api_hash: str) -> Telegram
 
 async def main_async(args) -> None:
     project = os.getenv("FACE_PROJECT_ID","teak-banner-dome")
-    channel_id = int(secret(project,"channel-id"))
+    configured_ids = channel_ids(project)
     database = Database(os.environ["FACE_CLOUD_SQL_INSTANCE"],os.environ["FACE_DB_USER"],
                         os.environ.get("FACE_DB_NAME","face_index"),
                         os.environ.get("FACE_CLOUD_SQL_IP_TYPE","PRIVATE"))
-    repo = Repository(database,channel_id)
+    repos = {channel_id: Repository(database,channel_id) for channel_id in configured_ids}
     try:
         if args.command == "status":
-            print(json.dumps(repo.counts(),sort_keys=True))
+            print(json.dumps({str(ident): repo.counts() for ident,repo in repos.items()},sort_keys=True))
             return
         if args.command == "requeue":
+            repo = repos[args.channel_id]
             repo.requeue(args.message_id,args.attachment_index)
-            print(json.dumps({"requeued_message_id":args.message_id,"attachment_index":args.attachment_index}))
+            print(json.dumps({"channel_id":args.channel_id,"requeued_message_id":args.message_id,
+                              "attachment_index":args.attachment_index}))
             return
         api_id = int(secret(project,"api-id"))
         api_hash = secret(project,"api-hash")
@@ -698,17 +717,18 @@ async def main_async(args) -> None:
         try:
             if not await telegram.is_user_authorized():
                 raise RuntimeError("Telegram user session is revoked")
-            channel = None
+            channels = {}
             async for dialog in telegram.iter_dialogs():
-                if getattr(dialog.entity,"id",None) == channel_id and dialog.is_channel:
-                    channel = dialog.entity
-                    break
-            if channel is None:
-                raise RuntimeError("Configured Telegram channel is not accessible")
-            result = await scan(telegram,channel,repo,weekly=args.command == "weekly")
-            if args.command == "inventory":
-                result["inventory"] = repo.inventory_summary()
-            print(json.dumps(result,sort_keys=True))
+                ident = getattr(dialog.entity,"id",None)
+                if ident in repos and dialog.is_channel:
+                    channels[ident] = dialog.entity
+            if len(channels) != len(repos):
+                raise RuntimeError("A configured Telegram channel is not accessible")
+            for ident,repo in repos.items():
+                result = await scan(telegram,channels[ident],repo,weekly=args.command == "weekly")
+                if args.command == "inventory":
+                    result["inventory"] = repo.inventory_summary()
+                print(json.dumps({"channel_id":ident,**result},sort_keys=True))
             if args.command == "inventory":
                 return
             csek = load_csek_secret(project,os.getenv("FACE_CSEK_SECRET","face-batch-gcs-csek"))
@@ -717,41 +737,56 @@ async def main_async(args) -> None:
             scratch = Path(os.getenv("FACE_TELEGRAM_SCRATCH","/scratch/telegram"))
             scratch.mkdir(mode=0o700,parents=True,exist_ok=True)
             principal = os.environ["FACE_SUBMISSION_PRINCIPAL"]
-            username = getattr(channel,"username",None)
             deadline = time.monotonic()+min(args.max_seconds,6*24*3600)
             processed = 0
-            while processed < args.max_items and time.monotonic() < deadline:
-                item = repo.claim(args.pilot_message_ids)
-                if item is None:
+            stop = False
+            while processed < args.max_items and time.monotonic() < deadline and not stop:
+                claimed = False
+                for ident,repo in repos.items():
+                    if processed >= args.max_items or time.monotonic() >= deadline:
+                        break
+                    item = repo.claim(args.pilot_message_ids)
+                    if item is None:
+                        continue
+                    claimed = True
+                    channel = channels[ident]
+                    username = getattr(channel,"username",None)
+                    page_url = f"https://t.me/{username}/{item['message_id']}" if username else None
+                    try:
+                        await process_item(telegram,channel,repo,queue,archive,item,scratch,
+                                           principal,page_url)
+                    except QueueFull:
+                        repo.release(item,"queue_full",capacity=True)
+                        log_item_event("queue_full",item,alert=False,channel_id=ident)
+                        stop = True
+                        break
+                    except LowDiskError:
+                        repo.release(item,"low_disk",capacity=True)
+                        log_item_event("low_disk",item,channel_id=ident)
+                        stop = True
+                        break
+                    except (FloodWaitError,FloodPremiumWaitError) as error:
+                        checkpoint_flood_wait(repo,item,error)
+                        stop = True
+                        break
+                    except NeedsReview:
+                        repo.release(item,"media_needs_review",terminal=True)
+                        log_item_event("media_needs_review",item,channel_id=ident)
+                    except (AuthKeyUnregisteredError,SessionRevokedError,
+                            UserDeactivatedError,UserDeactivatedBanError) as error:
+                        repo.release(item,"session_revoked",retry_seconds=3600)
+                        log_item_event("session_revoked",item,channel_id=ident)
+                        raise RuntimeError("Telegram user session is revoked") from error
+                    except Exception as error:
+                        repo.release(item,"transient_failure")
+                        log_item_event("transient_failure",item,channel_id=ident,
+                                       error_type=type(error).__name__)
+                    processed += 1
+                if not claimed:
                     break
-                page_url = f"https://t.me/{username}/{item['message_id']}" if username else None
-                try:
-                    await process_item(telegram,channel,repo,queue,archive,item,scratch,
-                                       principal,page_url)
-                except QueueFull:
-                    repo.release(item,"queue_full",capacity=True)
-                    log_item_event("queue_full",item,alert=False)
-                    break
-                except LowDiskError:
-                    repo.release(item,"low_disk",capacity=True)
-                    log_item_event("low_disk",item)
-                    break
-                except (FloodWaitError,FloodPremiumWaitError) as error:
-                    checkpoint_flood_wait(repo,item,error)
-                    break
-                except NeedsReview:
-                    repo.release(item,"media_needs_review",terminal=True)
-                    log_item_event("media_needs_review",item)
-                except (AuthKeyUnregisteredError,SessionRevokedError,
-                        UserDeactivatedError,UserDeactivatedBanError) as error:
-                    repo.release(item,"session_revoked",retry_seconds=3600)
-                    log_item_event("session_revoked",item)
-                    raise RuntimeError("Telegram user session is revoked") from error
-                except Exception as error:
-                    repo.release(item,"transient_failure")
-                    log_item_event("transient_failure",item,error_type=type(error).__name__)
-                processed += 1
-            print(json.dumps({"processed_this_pass":processed,"status":repo.counts()},sort_keys=True))
+            print(json.dumps({"processed_this_pass":processed,
+                              "status":{str(ident):repo.counts() for ident,repo in repos.items()}},
+                             sort_keys=True))
         finally:
             await telegram.disconnect()
     finally:
@@ -764,6 +799,7 @@ def main():
     parser.add_argument("--max-items",type=int,default=1_000_000)
     parser.add_argument("--max-seconds",type=int,default=6*24*3600)
     parser.add_argument("--message-id",type=int)
+    parser.add_argument("--channel-id",type=int)
     parser.add_argument("--attachment-index",type=int,default=0)
     parser.add_argument("--pilot-message-ids",help="Comma-separated inventory message IDs for a bounded pilot")
     args = parser.parse_args()
@@ -771,6 +807,8 @@ def main():
         parser.error("Limits must be positive")
     if args.command == "requeue" and (args.message_id is None or args.message_id <= 0 or args.attachment_index < 0):
         parser.error("requeue requires a positive --message-id and nonnegative --attachment-index")
+    if args.command == "requeue" and args.channel_id is None:
+        parser.error("requeue requires --channel-id")
     if args.pilot_message_ids:
         if args.command != "run" or args.max_items > 50:
             parser.error("Pilot IDs require run with --max-items at most 50")

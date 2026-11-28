@@ -57,9 +57,15 @@ def historical_handoff_complete() -> bool:
         try:
             cursor = connection.cursor()
             try:
-                cursor.execute("SELECT backfill_complete FROM telegram_channel_state")
+                configured = os.environ.get("FACE_TELEGRAM_CHANNEL_IDS", "")
+                expected = {int(value.removeprefix("-100")) for value in configured.split(",") if value}
+                cursor.execute("SELECT channel_id,backfill_complete FROM telegram_channel_state")
                 channels = cursor.fetchall()
-                if len(channels) != 1 or not channels[0][0]:
+                if expected:
+                    complete = {int(ident) for ident,done in channels if done}
+                    if not expected.issubset(complete):
+                        return False
+                elif len(channels) != 1 or not channels[0][1]:
                     return False
                 cursor.execute("""SELECT EXISTS(SELECT 1 FROM telegram_media_item
                     WHERE state IN ('pending','leased','archived'))""")
@@ -88,6 +94,13 @@ def historical_work_health() -> tuple[bool, datetime.datetime | None]:
                     COALESCE(max(updated_at) FILTER (WHERE state='queued'),min(created_at))
                     FROM telegram_media_item""")
                 ready,last_handoff = cursor.fetchone()
+                configured = os.environ.get("FACE_TELEGRAM_CHANNEL_IDS", "")
+                expected = {int(value.removeprefix("-100")) for value in configured.split(",") if value}
+                if expected:
+                    cursor.execute("SELECT channel_id FROM telegram_channel_state WHERE backfill_complete")
+                    complete = {int(row[0]) for row in cursor.fetchall()}
+                    if not expected.issubset(complete):
+                        return True,None
                 return ready > 0,last_handoff
             finally:
                 cursor.close()

@@ -26,7 +26,7 @@ if str(ROOT) not in sys.path:
 
 from worker.storage import load_csek_secret
 from worker.telegram_conversion import NeedsReview, inspect_video
-from worker.telegram_import import Archive, secret
+from worker.telegram_import import Archive, channel_ids
 
 SAMPLE_FRACTIONS = (0.0, 0.25, 0.5, 0.75, 0.9, 0.99)
 
@@ -113,13 +113,14 @@ def main() -> None:
     choice = parser.add_mutually_exclusive_group(required=True)
     choice.add_argument("--all", action="store_true", help="Review all needs_review items")
     choice.add_argument("--message-id", type=int, help="Review one message ID")
+    parser.add_argument("--channel-id", type=int, help="Normalized positive channel ID")
     parser.add_argument("--scratch", type=Path, default=Path("/tmp"))
     args = parser.parse_args()
     if args.message_id is not None and args.message_id <= 0:
         parser.error("--message-id must be positive")
     args.scratch.mkdir(mode=0o700, parents=True, exist_ok=True)
     project = os.getenv("FACE_PROJECT_ID", "teak-banner-dome")
-    channel_id = int(secret(project, "channel-id"))
+    channel_id = args.channel_id or channel_ids(project)[0]
     password = secretmanager.SecretManagerServiceClient().access_secret_version(
         request={"name": f"projects/{project}/secrets/face-batch-postgres-admin-password/versions/latest"}
     ).payload.data.decode().strip()

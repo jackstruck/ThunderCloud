@@ -19,7 +19,8 @@ from telethon.errors import FloodPremiumWaitError, FloodWaitError
 from worker.telegram_conversion import (InvalidColorSpace, Output, image_outputs,
                                         verify_video, video_outputs)
 from worker.telegram_import import (Archive, Repository, batch_id, checkpoint_flood_wait,
-                                    classify, create_telegram_client, output_key, process_item, scan)
+                                    channel_ids, classify, create_telegram_client, output_key,
+                                    process_item, scan)
 from worker import telegram_controller
 from worker.telegram_controller import start
 
@@ -154,6 +155,13 @@ def message(ident, kind="photo"):
 
 
 class TelegramImportTests(unittest.TestCase):
+    def test_channel_ids_normalize_peer_form_and_reject_duplicates(self):
+        with patch.dict(os.environ,{"FACE_TELEGRAM_CHANNEL_IDS":"4465483202,-1004467313971"}):
+            self.assertEqual(channel_ids("test"),[4465483202,4467313971])
+        with patch.dict(os.environ,{"FACE_TELEGRAM_CHANNEL_IDS":"4467313971,-1004467313971"}):
+            with self.assertRaises(ValueError):
+                channel_ids("test")
+
     def test_both_flood_waits_pause_downloads_without_consuming_item_attempts(self):
         class Repo:
             def __init__(self): self.calls = []
@@ -613,11 +621,35 @@ class TelegramImportTests(unittest.TestCase):
             def close(self): pass
         env={"FACE_CLOUD_SQL_INSTANCE":"test","FACE_DB_USER":"test"}
         with patch.dict(os.environ,env):
-            for channels,active,expected in (([],False,False), ([(False,)],False,False),
-                                             ([(True,)],True,False), ([(True,)],False,True)):
+            for channels,active,expected in (([],False,False), ([(4465483202,False)],False,False),
+                                             ([(4465483202,True)],True,False),
+                                             ([(4465483202,True)],False,True)):
                 with patch.object(telegram_controller,"Database",return_value=Database(
                         Cursor(channels,active))):
                     self.assertEqual(telegram_controller.historical_handoff_complete(),expected)
+            env["FACE_TELEGRAM_CHANNEL_IDS"] = "4465483202,-1004467313971"
+            with patch.dict(os.environ,env):
+                with patch.object(telegram_controller,"Database",return_value=Database(
+                        Cursor([(4465483202,True)],False))):
+                    self.assertFalse(telegram_controller.historical_handoff_complete())
+
+    def test_new_channel_scan_starts_when_no_media_is_ready(self):
+        class Cursor:
+            def execute(self, *_): pass
+            def fetchone(self): return (0,None)
+            def fetchall(self): return [(4465483202,)]
+            def close(self): pass
+        class Connection:
+            def cursor(self): return Cursor()
+            def close(self): pass
+        class Database:
+            def __init__(self, *_): pass
+            def connect(self): return Connection()
+            def close(self): pass
+        env={"FACE_CLOUD_SQL_INSTANCE":"test","FACE_DB_USER":"test",
+             "FACE_TELEGRAM_CHANNEL_IDS":"4465483202,-1004467313971"}
+        with patch.dict(os.environ,env), patch.object(telegram_controller,"Database",Database):
+            self.assertEqual(telegram_controller.historical_work_health(),(True,None))
 
 
 if __name__ == "__main__":
